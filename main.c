@@ -128,7 +128,7 @@ static void H265DecSaveFile(FILE *fpOutFile, FILE *fpOutFileIL, IH265DEC_OUTARGS
             pstOutArgs->uiUVStride,    // UV步长
             pstOutArgs->uiBitDepthY,   // Y位深10bit
             (float)(pstOutArgs->uiVpsTimeScale)/(float)(pstOutArgs->uiVpsNumUnitsInTick),   // 帧率
-            &output_path1             // 输出图片路径
+            output_path1              // 输出图片路径
     );
 }
 

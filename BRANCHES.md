@@ -28,14 +28,20 @@ git show archive/prototypes:convert_rgb_200fps.cpp
 
 ```powershell
 git switch variant/opencv
-cmake -S . -B build
-cmake --build build
+cmake --preset mingw          # 首次配置，或删掉 build/ 之后执行一次
+cmake --build --preset mingw
 .\build\msvcexplme.exe -i test.h265
 
 git switch main
 git diff main variant/opencv -- convert_rgb.cpp   # 与当前实现的差异
 git log --all --graph --oneline --decorate
 ```
+
+> 本机没有安装 Visual Studio，直接 `cmake -S . -B build` 会默认选 NMake 生成器并报
+> “CMAKE_C_COMPILER not set”，所以仓库里带了 `CMakePresets.json`
+> （MinGW Makefiles + PATH 里的 gcc/g++）。
+> 另外，`build/` 是本地缓存、不进仓库；如果它来自已卸载的旧 CLion（例如 2024.1），
+> CMake 会报 “is not a full path to an existing compiler tool”，删掉 `build/` 重新配置即可。
 
 ## 说明
 
