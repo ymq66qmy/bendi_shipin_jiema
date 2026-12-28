@@ -98,6 +98,15 @@ int wmain(int argc, wchar_t **argv) try {
     playback.request(test, 0, false, hevc::Backend::FFmpeg);
     for (size_t i = 0; i <= 44; ++i) read(i);
     require(!std::memcmp(frame->pixels.get(), reference.data(), bytes), "Incorrect FFmpeg seek picture");
+    playback.request(test, 44, false, hevc::Backend::FFmpegPlain, true);
+    read(44);
+    require(frame->backend == hevc::Backend::FFmpegPlain && frame->measuredFps.value_or(0) > 0,
+            "Plain FFmpeg measurement failed");
+    require(!std::memcmp(frame->pixels.get(), reference.data(), bytes), "Plain FFmpeg seek pixels differ");
+    playback.request(test, 44, false, hevc::Backend::FFmpeg);
+    read(44);
+    require(frame->backend == hevc::Backend::FFmpeg && !frame->measuredFps, "Failed to restore FFmpeg auto mode");
+    require(!std::memcmp(frame->pixels.get(), reference.data(), bytes), "Switching CPU modes changed the picture");
     for (const auto &gpu : hevc::gpuAdapters()) {
         if (!gpu.supports(8)) continue;
         const hevc::Backend hardware{hevc::Backend::D3D11, gpu.index};

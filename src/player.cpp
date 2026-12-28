@@ -15,7 +15,9 @@ Box Layout::bounds(A a) const {
     const int c = w / 2, y = baseline();
     const int left = std::min(226, c - 282), topY = y - 284;
     const int panelX = w - 644;
-    if (a >= A::FirstGpu) return {panelX + 8, 218 + int(gpuRow(a)) * 54, 354, 50};
+    if (a >= A::FirstGpu) return {panelX + 8, gpuTop + int(gpuRow(a)) * 54, 354, 50};
+    for (size_t i = 0; i < std::size(cpuChoices); ++i)
+        if (a == cpuChoices[i].action) return {panelX + 8, cpuTop + int(i) * 40, 354, 38};
     if (a >= A::FirstPreset && a <= A::LastPreset) {
         const int i = int(a) - int(A::FirstPreset);
         return {left + 13 + (i % 4) * 68, topY + 88 + (i / 4) * 36, 62, 30};
@@ -28,9 +30,7 @@ Box Layout::bounds(A a) const {
         case A::FpsUp:     return {left + 248, topY + 44, 32, 32};
         case A::SourceFps: return {left + 8, topY + 206, 276, 40};
         case A::Decoder:  return {w - 452, 14, 178, 36};
-        case A::DecoderPanel: return {panelX, 56, 370, 170 + int(std::max<size_t>(1, gpuRows())) * 54};
-        case A::HiSi:     return {panelX + 8, 96, 354, 38};
-        case A::FFmpeg:   return {panelX + 8, 136, 354, 38};
+        case A::DecoderPanel: return {panelX, 56, 370, gpuTop - 48 + int(std::max<size_t>(1, gpuRows())) * 54};
         case A::Open:     return {w - 256, 14, 112, 36};
         case A::Info:     return {w - 132, 14, 108, 36};
         case A::Measure:  return {w - 122, top + 73 + 7 * infoGap(), 102, 28};
@@ -69,8 +69,8 @@ A Player::hit(int x, int y) const {
 #ifdef WITH_FFMPEG
     if (l.bounds(A::Decoder).contains(x, y)) return A::Decoder;
     if (decoderMenu && l.bounds(A::DecoderPanel).contains(x, y)) {
-        for (A a : {A::HiSi, A::FFmpeg})
-            if (l.bounds(a).contains(x, y)) return a;
+        for (const auto &choice : cpuChoices)
+            if (l.bounds(choice.action).contains(x, y)) return choice.action;
         for (size_t i = 0; i < l.gpuRows(); ++i) {
             if (!l.bounds(gpuAction(i)).contains(x, y)) continue;
             const auto &gpu = hevc::gpuAdapters()[gpuOffset + i];
@@ -164,7 +164,8 @@ void Player::switchDecoder(hevc::Backend selected) {
 }
 
 void Player::cycleDecoder() {
-    if (backend == hevc::Backend::HiSi) return switchDecoder(hevc::Backend::FFmpeg);
+    for (size_t i = 1; i < std::size(cpuChoices); ++i)
+        if (backend == cpuChoices[i - 1].backend) return switchDecoder(cpuChoices[i].backend);
     for (const auto &gpu : hevc::gpuAdapters()) {
         if (gpu.index > backend.adapter && gpu.supports(frame ? frame->depth : 0))
             return switchDecoder({hevc::Backend::D3D11, gpu.index});
@@ -302,6 +303,12 @@ void Player::invoke(A a) {
         fpsMenu = false;
         decoderMenu = !decoderMenu;
         gpuOffset = 0;
+        if (decoderMenu && backend.gpu()) {
+            const auto &gpus = hevc::gpuAdapters();
+            const auto rows = layout().gpuRows();
+            for (size_t i = rows; i < gpus.size(); ++i)
+                if (gpus[i].index == backend.adapter) gpuOffset = i + 1 - rows;
+        }
         update();
         return;
     }
@@ -313,8 +320,8 @@ void Player::invoke(A a) {
         return;
     }
     if (a >= A::Fps && a <= A::LastPreset) return selectFps(a);
-    if (a == A::HiSi) return switchDecoder(hevc::Backend::HiSi);
-    if (a == A::FFmpeg) return switchDecoder(hevc::Backend::FFmpeg);
+    for (const auto &choice : cpuChoices)
+        if (a == choice.action) return switchDecoder(choice.backend);
     if (a == A::Open || a == A::Select) return choose();
     if (a == A::Full) return toggleFull();
     if (!frame) return;
@@ -468,8 +475,8 @@ LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
             const int y = int(std::lround(GET_Y_LPARAM(data) / dpi));
             pressed = hit(mouseX, y);
             if (pressed < A::Fps) fpsMenu = false;
-            if (pressed != A::Decoder && pressed != A::DecoderPanel && pressed != A::HiSi &&
-                pressed != A::FFmpeg && pressed < A::FirstGpu) decoderMenu = false;
+            if ((pressed < A::Decoder || pressed > A::FFmpegPlain) && pressed < A::FirstGpu)
+                decoderMenu = false;
             if (message == WM_LBUTTONDBLCLK && pressed == A::None && frame &&
                 y > Layout::top && y < layout().h - Layout::bottom) {
                 toggleFull();

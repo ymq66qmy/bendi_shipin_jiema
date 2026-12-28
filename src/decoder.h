@@ -10,7 +10,7 @@
 namespace hevc {
 
 struct Backend {
-    enum Mode { HiSi, FFmpeg, D3D11 };
+    enum Mode { HiSi, FFmpeg, FFmpegPlain, D3D11 };
     Mode mode;
     int adapter; // DXGI index, only for D3D11
     constexpr Backend(Mode m = HiSi, int index = -1) : mode(m), adapter(index) {}

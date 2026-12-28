@@ -1,5 +1,7 @@
 #include "channel.h"
 #include <cstring>
+#include <mutex>
+#include <shared_mutex>
 #include <windows.h>
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -7,6 +9,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
+#include <libavutil/cpu.h>
 #include <libavutil/hwcontext_d3d11va.h>
 }
 
@@ -46,6 +49,7 @@ struct Api {
     Library codec{L"avcodec", LIBAVCODEC_VERSION_MAJOR};
 #define IMPORT(lib, name) decltype(&::name) name = lib.symbol<decltype(&::name)>(#name)
     IMPORT(util, av_version_info);
+    IMPORT(util, av_force_cpu_flags);
     IMPORT(util, av_strerror);
     IMPORT(util, av_frame_alloc);
     IMPORT(util, av_frame_free);
@@ -70,6 +74,26 @@ const Api &api() {
     static const Api functions;
     return functions;
 }
+
+// av_force_cpu_flags affects the whole FFmpeg runtime. Normal channels can
+// overlap, but a plain channel owns the override until its codec is freed.
+class CpuDispatch {
+    inline static std::shared_mutex mutex;
+    std::shared_lock<std::shared_mutex> normal{mutex, std::defer_lock};
+    std::unique_lock<std::shared_mutex> plain{mutex, std::defer_lock};
+public:
+    explicit CpuDispatch(Backend backend) {
+        if (backend == Backend::FFmpegPlain) {
+            plain.lock();
+            api().av_force_cpu_flags(0);
+        } else {
+            normal.lock();
+        }
+    }
+    ~CpuDispatch() {
+        if (plain.owns_lock()) api().av_force_cpu_flags(-1);
+    }
+};
 
 void check(int result) {
     if (result >= 0) return;
@@ -114,6 +138,7 @@ void attachGpu(AVCodecContext *context, const AVCodec *codec, const GpuAdapter &
 
 class FFmpeg final : public Channel {
     const Api &av = api();
+    CpuDispatch dispatch;
     std::unique_ptr<AVCodecContext, Free<AVCodecContext>> context{nullptr, {av.avcodec_free_context}};
     std::unique_ptr<AVPacket, Free<AVPacket>> packet{av.av_packet_alloc(), {av.av_packet_free}};
     std::unique_ptr<AVFrame, Free<AVFrame>> frame{av.av_frame_alloc(), {av.av_frame_free}};
@@ -194,7 +219,8 @@ class FFmpeg final : public Channel {
     }
 
 public:
-    FFmpeg(const Sequence &s, const Options &options, const Sink &sink) : Channel(s, sink) {
+    FFmpeg(const Sequence &s, const Options &options, const Sink &sink)
+        : Channel(s, sink), dispatch(options.backend) {
         const AVCodec *codec = av.avcodec_find_decoder(AV_CODEC_ID_HEVC);
         if (!codec) throw std::runtime_error("FFmpeg HEVC decoder unavailable");
         context.reset(av.avcodec_alloc_context3(codec));
@@ -210,7 +236,7 @@ public:
             attachGpu(context.get(), codec, *gpuAdapter(options.backend.adapter));
         }
         context->thread_count = int(options.threads);
-        context->thread_type = FF_THREAD_FRAME;
+        context->thread_type = options.backend == Backend::FFmpegPlain ? 0 : FF_THREAD_FRAME;
         context->err_recognition = AV_EF_EXPLODE;
         check(av.avcodec_open2(context.get(), codec, nullptr));
     }

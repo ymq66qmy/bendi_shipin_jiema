@@ -39,6 +39,7 @@ Text cpuName() {
 #ifdef WITH_FFMPEG
 Text decoderLabel(hevc::Backend backend) {
     if (backend.gpu()) return L"FFmpeg  ·  GPU " + std::to_wstring(backend.adapter);
+    if (backend == hevc::Backend::FFmpegPlain) return L"FFmpeg  ·  无加速";
     return backend == hevc::Backend::HiSi ? L"海思  ·  CPU" : L"FFmpeg  ·  CPU";
 }
 #endif
@@ -182,7 +183,8 @@ struct Canvas {
         y += 12;
         label(L"本次解码", {x + 18, y, 110, 26}, 15, paper, StringAlignmentNear, true);
         y += 33;
-        row(f.backend.gpu() ? L"GPU 硬件解码" : L"CPU 软件解码",
+        row(f.backend.gpu() ? L"GPU 硬件解码" :
+            f.backend == hevc::Backend::FFmpegPlain ? L"CPU 无加速" : L"CPU 软件解码",
             (f.backend == hevc::Backend::HiSi ? L"HiSi  " : L"FFmpeg  ") + f.version);
         row(L"满速实测", measurement, accent);
 
@@ -225,21 +227,20 @@ struct Canvas {
             if (chosen) dot(x + 26, cy, 3, accent);
             return !enabled ? dim : chosen ? accent : paper;
         };
-        for (auto a : {A::HiSi, A::FFmpeg}) {
-            const auto area = l.bounds(a);
-            const auto color = option(a, selected == (a == A::HiSi ? hevc::Backend::HiSi : hevc::Backend::FFmpeg), true);
-            label(a == A::HiSi ? L"海思  H.265" : L"FFmpeg  HEVC", {x + 42, area.y, 174, area.h}, 14, color);
-            label(a == A::HiSi ? L"海思 SDK" : L"CPU 自动优化",
-                  {x + 217, area.y, 132, area.h}, 12, secondary, StringAlignmentFar);
+        for (const auto &choice : cpuChoices) {
+            const auto area = l.bounds(choice.action);
+            const auto color = option(choice.action, selected == choice.backend, true);
+            label(choice.label, {x + 42, area.y, 174, area.h}, 14, color);
+            label(choice.detail, {x + 217, area.y, 132, area.h}, 12, secondary, StringAlignmentFar);
         }
-        box({x + 17, 181, b.w - 34, 1}, border);
-        label(L"GPU 硬件解码", {x + 15, 184, 130, 32}, 14, paper, StringAlignmentNear, true);
+        box({x + 17, l.gpuTop - 37, b.w - 34, 1}, border);
+        label(L"GPU 硬件解码", {x + 15, l.gpuTop - 34, 130, 32}, 14, paper, StringAlignmentNear, true);
         const auto &gpus = hevc::gpuAdapters();
         const auto rows = l.gpuRows();
         label(gpus.size() > rows ? L"FFmpeg · D3D11VA  /  滚轮查看更多" : L"FFmpeg  ·  D3D11VA",
-              {x + 135, 184, 219, 32}, 12, secondary, StringAlignmentFar);
+              {x + 135, l.gpuTop - 34, 219, 32}, 12, secondary, StringAlignmentFar);
         if (gpus.empty())
-            label(L"未检测到可用的 D3D11 视频设备", {x + 16, 218, 338, 48}, 14, secondary, StringAlignmentCenter);
+            label(L"未检测到可用的 D3D11 视频设备", {x + 16, l.gpuTop, 338, 48}, 14, secondary, StringAlignmentCenter);
         for (size_t i = 0; i < rows; ++i) {
             const auto &gpu = gpus[offset + i];
             const bool enabled = gpu.supports(depth);

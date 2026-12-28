@@ -33,6 +33,10 @@ int wmain() try {
     }
 #ifdef WITH_FFMPEG
     require(PlayerSettings(root).decoder() == Backend::FFmpeg, "Did not restore FFmpeg");
+    settings.saveDecoder(Backend::FFmpegPlain);
+    require(PlayerSettings(root).decoder() == Backend::FFmpegPlain, "Did not restore plain FFmpeg");
+    settings.saveDecoder(Backend::FFmpeg);
+    require(PlayerSettings(root).decoder() == Backend::FFmpeg, "Lost CPU auto mode after plain FFmpeg");
     for (const auto &gpu : hevc::gpuAdapters()) {
         if (!gpu.supports()) continue;
         const Backend hardware{Backend::D3D11, gpu.index};

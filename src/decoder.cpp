@@ -98,6 +98,7 @@ size_t Stream::restart(size_t frame, Backend backend) const {
 
 const char *backendName(Backend backend) {
     if (backend.gpu()) return "FFmpeg D3D11VA";
+    if (backend == Backend::FFmpegPlain) return "FFmpeg plain";
     return backend == Backend::HiSi ? "HiSi" : "FFmpeg";
 }
 
@@ -221,7 +222,11 @@ Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start)
         throw runtime_error("Invalid starting picture");
     const auto &groups = stream.groups(opt.backend);
     const auto &s = stream.sequence();
-    if (opt.backend.gpu()) {
+    if (opt.backend == Backend::FFmpegPlain) {
+        if (opt.jobs > 1 || opt.threads > 1)
+            throw runtime_error("FFmpeg plain uses a single job and a single decoder thread");
+        opt.jobs = opt.threads = 1;
+    } else if (opt.backend.gpu()) {
         const auto *gpu = gpuAdapter(opt.backend.adapter);
         if (!gpu || !gpu->supports(s.depth)) throw runtime_error("GPU does not support this HEVC profile");
         if (opt.jobs > 1 || opt.threads > 1) throw runtime_error("GPU mode uses one decoder session");

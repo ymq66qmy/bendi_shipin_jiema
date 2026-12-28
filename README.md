@@ -29,9 +29,14 @@
 | --- | --- | --- |
 | 海思 H.265 | CPU | 默认海思 Windows SDK，多线程解码 |
 | FFmpeg HEVC | CPU | FFmpeg 根据处理器能力选择优化代码，Intel 和 AMD 共用此项 |
+| FFmpeg 无加速 | CPU | 单路、单线程，关闭 FFmpeg 运行时选择的 SIMD 优化，供对比测试 |
 | FFmpeg GPU | 核显或独显的视频解码单元 | 按实际设备型号和 HEVC 8 / 10 位支持情况选择 |
 
+“无加速”对解码和满速测速都生效。它不创建 GPU 设备，使用 [av_force_cpu_flags(0)](https://ffmpeg.org/doxygen/trunk/cpu_8h.html) 禁用 FFmpeg 的 CPU 特性自动选择。离开此模式后恢复自动检测。编译器的基础优化和播放器的画面转换保持不变。
+
 GPU 模式通过 [FFmpeg D3D11VA](https://ffmpeg.org/ffmpeg.html#Advanced-Video-options) 使用 Windows 的视频解码接口。Intel、AMD、NVIDIA 的设备共用此入口。集成显卡也列在 GPU 组。可用性取决于显卡和驱动通过 [D3D11 视频解码能力查询](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11videodevice-checkvideodecoderformat) 报告的格式及实际码流。装好新显卡和驱动后重新启动播放器即可检测。
+
+显卡较多时，在菜单中滚动鼠标滚轮查看其余设备。选择后只用指定的一块显卡解码。再次打开菜单会自动显示已选设备。
 
 播放器按设备标识保存选择。已选显卡移除时会使用 FFmpeg CPU。若显卡不支持当前视频的位深，对应选项会置灰。播放中硬解失败会提示并切换到 FFmpeg CPU，保留此前保存的显卡选择。切换解码方式时保留当前位置、播放状态和倍速。按 I 查看实际解码方式、库版本和媒体参数。
 
@@ -66,6 +71,7 @@ ctest --test-dir build-release --output-on-failure
 .\build-release\decoder.exe --version
 .\build-release\decoder.exe --decoder hisi -i .\test.h265 --repeat 5
 .\build-release\decoder.exe --decoder ffmpeg -i .\test.h265 --repeat 5
+.\build-release\decoder.exe --decoder ffmpeg-plain -i .\test.h265 --verify
 .\build-release\decoder.exe --list-gpus
 .\build-release\decoder.exe --decoder gpu -i .\test.h265 --verify
 ```
@@ -85,14 +91,14 @@ ctest --test-dir build-release --output-on-failure
 | 选项 | 用途 |
 | --- | --- |
 | `-i 路径` | 打开裸码流，支持中文路径 |
-| `--decoder hisi`、`--decoder ffmpeg`、`--decoder gpu` | 分别选择海思 CPU、FFmpeg CPU、FFmpeg D3D11VA |
+| `--decoder hisi`、`--decoder ffmpeg`、`--decoder ffmpeg-plain`、`--decoder gpu` | 分别选择海思 CPU、FFmpeg CPU 自动优化、FFmpeg 无加速、FFmpeg D3D11VA |
 | `--list-gpus` | 显示适配器编号、型号及 HEVC Main / Main 10 支持情况 |
 | `--adapter 0` | 指定 GPU 编号。省略时按位深自动选首个兼容设备。命令行 GPU 测速失败会返回非零，避免把 CPU 结果记为 GPU |
 | `--version` | 输出所选解码库的版本并退出 |
 | `--repeat 5` | 文件读入一次，解码五次，报告中位数 |
 | `--jobs N` | 同时解码 N 个独立图像组，上限为可独立解码的分组数 |
-| `--threads N` | 海思用 1 或 2 选择单线程或多线程。FFmpeg CPU 支持 1 到 32 个帧线程。单独指定时只启用一个通道。GPU 的 jobs 和 threads 均固定为 1 |
-| `--verify` | 逐帧比对 Y、U、V 有效像素 CRC32C。GPU 以 FFmpeg CPU 单线程为参考，CPU 以同一解码库单线程为参考。校验耗时独立于测速 |
+| `--threads N` | 海思用 1 或 2 选择单线程或多线程。FFmpeg CPU 自动优化支持 1 到 32 个帧线程。单独指定时只启用一个通道。无加速和 GPU 模式的 jobs 和 threads 均固定为 1 |
+| `--verify` | 逐帧比对 Y、U、V 有效像素 CRC32C。FFmpeg 各模式以 FFmpeg CPU 自动优化单线程为参考，海思以海思单线程为参考。校验耗时独立于测速 |
 
 `frames` 只统计解码器实际输出的图像。程序在末尾排空重排缓冲区，遇到解码错误、缺帧或校验不符时返回非零。帧号按显示顺序计算。只有同时包含 VPS、SPS、PPS 和 IDR 的位置才作为独立分组起点。全 IDR 码流上观察到海思 SDK 重建通道会改变部分输出像素，因此海思模式对这类文件保持单通道连续解码。拖动或切回海思时会从头解码至指定帧，较长的文件可能需要等待。FFmpeg 可从具备完整参数集的 IDR 直接定位。
 

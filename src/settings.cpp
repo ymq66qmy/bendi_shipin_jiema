@@ -36,9 +36,10 @@ void PlayerSettings::write(const wchar_t *key, const wchar_t *value) const {
 hevc::Backend PlayerSettings::decoder() const {
 #ifdef WITH_FFMPEG
     const auto mode = read(L"Decoder");
-    if (mode == L"ffmpeg" || mode == L"gpu") {
+    if (mode == L"ffmpeg" || mode == L"ffmpeg-plain" || mode == L"gpu") {
         try {
             hevc::backendVersion(hevc::Backend::FFmpeg);
+            if (mode == L"ffmpeg-plain") return hevc::Backend::FFmpegPlain;
             if (mode == L"gpu") {
                 const auto id = read(L"Adapter");
                 for (const auto &gpu : hevc::gpuAdapters())
@@ -71,7 +72,8 @@ void PlayerSettings::saveDecoder(hevc::Backend backend) const {
         }
         return;
     }
-    write(L"Decoder", backend == hevc::Backend::FFmpeg ? L"ffmpeg" : L"hisi");
+    write(L"Decoder", backend == hevc::Backend::FFmpegPlain ? L"ffmpeg-plain" :
+                      backend == hevc::Backend::FFmpeg ? L"ffmpeg" : L"hisi");
 }
 
 void PlayerSettings::saveFrameRate(const PlaybackFps &fps) const {

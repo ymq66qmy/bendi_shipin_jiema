@@ -65,7 +65,8 @@ uint32_t checksum(const hevc::Frame &f) {
 
 void verify(const hevc::Stream &stream, hevc::Options opt) {
     std::vector<uint32_t> reference(stream.size());
-    const auto referenceDecoder = opt.backend.gpu() ? hevc::Backend(hevc::Backend::FFmpeg) : opt.backend;
+    const hevc::Backend referenceDecoder = opt.backend == hevc::Backend::HiSi
+        ? hevc::Backend::HiSi : hevc::Backend::FFmpeg;
     hevc::decode(stream, {1, 1, referenceDecoder}, [&](const hevc::Picture &picture) {
         reference[picture.number] = checksum(picture.frame);
         return true;
@@ -102,8 +103,9 @@ int wmain(int argc, wchar_t **argv) try {
             const std::wstring name = argv[++i];
             if (name == L"hisi") opt.backend = hevc::Backend::HiSi;
             else if (name == L"ffmpeg") opt.backend = hevc::Backend::FFmpeg;
+            else if (name == L"ffmpeg-plain") opt.backend = hevc::Backend::FFmpegPlain;
             else if (name == L"gpu") opt.backend = hevc::Backend::D3D11;
-            else throw std::runtime_error("Expected --decoder hisi, ffmpeg or gpu");
+            else throw std::runtime_error("Expected --decoder hisi, ffmpeg, ffmpeg-plain or gpu");
         }
         else if (arg == L"--list-gpus") {
             for (const auto &gpu : hevc::gpuAdapters())
@@ -123,7 +125,7 @@ int wmain(int argc, wchar_t **argv) try {
         else throw std::runtime_error("Invalid arguments. Run decoder.exe for usage.");
     }
     if (path.empty() && !versionOnly) {
-        std::puts("decoder.exe -i input.h265 [--decoder hisi|ffmpeg|gpu] [--adapter INDEX] [--jobs N] [--threads N] [--repeat N] [--verify] [--version] [--list-gpus]");
+        std::puts("decoder.exe -i input.h265 [--decoder hisi|ffmpeg|ffmpeg-plain|gpu] [--adapter INDEX] [--jobs N] [--threads N] [--repeat N] [--verify] [--version] [--list-gpus]");
         return 2;
     }
     if (opt.backend == hevc::Backend::HiSi && opt.threads > 2)

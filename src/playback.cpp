@@ -251,7 +251,7 @@ void Playback::run() {
                 return true;
             };
             // Feed one ordered stream and retain at most three converted frames.
-            const unsigned threads = backend.gpu() ? 1 : backend == hevc::Backend::HiSi ? 2 : 3;
+            const unsigned threads = backend == hevc::Backend::HiSi ? 2 : backend == hevc::Backend::FFmpeg ? 3 : 1;
             hevc::decode(*stream, {1, threads, backend}, consume, stream->restart(target, backend));
         } catch (const std::exception &e) {
             std::lock_guard guard(mutex_);
