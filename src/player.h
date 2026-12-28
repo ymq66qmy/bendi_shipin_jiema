@@ -5,7 +5,7 @@
 #include <array>
 #include <chrono>
 
-enum class Action { None, Open, Select, HiSi, FFmpeg, Info, Timeline, Stop, Back, Play, Forward,
+enum class Action { None, Open, Select, HiSi, FFmpeg, Info, Measure, Timeline, Stop, Back, Play, Forward,
                     Slower, Rate, Faster, Full, Fps, FpsPanel, FixedFps, SourceFps, FpsDown, FpsUp,
                     FirstPreset, LastPreset = FirstPreset + PlaybackFps::presets.size() - 1 };
 constexpr Action presetAction(size_t i) { return Action(int(Action::FirstPreset) + i); }
@@ -23,6 +23,8 @@ struct Layout {
     static constexpr int top = 64, bottom = 116, side = 264;
     int baseline() const { return h - 48; }
     int middle() const { return top + (h - top - bottom) / 2; }
+    bool fitsInfo() const { return h >= 540 && w >= 805; }
+    int infoGap() const { return std::clamp((h - top - bottom - 118) / 13, 18, 37); }
     Box bounds(Action a) const;
 };
 
@@ -51,7 +53,8 @@ private:
     Playback playback;
     std::filesystem::path path;
     std::unique_ptr<Surface> frame;
-    std::optional<size_t> decodedLastSecond;
+    std::optional<double> estimatedFps;
+    bool measuring = false, measureFailed = false;
     State state = State::Empty;
     PlayerSettings settings;
     hevc::Backend backend = settings.decoder();
@@ -78,7 +81,7 @@ private:
     void schedule() const;
     void update() const { InvalidateRect(hwnd, nullptr, FALSE); }
     void choose();
-    void requestFrame(bool reopen = false);
+    void requestFrame(bool reopen = false, bool measure = false);
     void switchDecoder(hevc::Backend selected);
     void tick();
     void invoke(Action action);

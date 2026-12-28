@@ -93,6 +93,23 @@ void render(const hevc::Frame &in, Surface &out) {
     out.depth = in.depth;
     out.format = in.depth == 8 ? L"yuv420p" : L"yuv420p10le";
 }
+
+// Use the CLI's automatic parallelism on the indexed stream. Count completed
+// pictures only, including those from additional passes on short clips.
+size_t measureSecond(const hevc::Stream &stream, hevc::Backend backend,
+                     const std::atomic_ullong &generation, unsigned long long active) {
+    std::atomic_size_t frames{0};
+    const auto end = Clock::now() + std::chrono::seconds(1);
+    auto count = [&](const hevc::Picture &) {
+        if (generation.load(std::memory_order_relaxed) != active || Clock::now() >= end)
+            return false;
+        frames.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    };
+    while (generation == active && Clock::now() < end)
+        hevc::decode(stream, {0, 0, backend}, count);
+    return frames.load();
+}
 } // namespace
 
 Playback::Playback(HWND window) : window_(window), worker_(&Playback::run, this) {}
@@ -101,17 +118,19 @@ Playback::~Playback() {
     {
         std::lock_guard lock(mutex_);
         quit_ = true;
+        ++generation_;
     }
     changed_.notify_one();
     worker_.join();
 }
 
 void Playback::request(const std::filesystem::path &path, size_t target, bool reopen,
-                       hevc::Backend backend) {
+                       hevc::Backend backend, bool measure) {
     std::lock_guard lock(mutex_);
     path_ = path;
     target_ = target;
     backend_ = backend;
+    measure_ = measure;
     reopen_ = reopen_ || reopen;
     ++generation_;
     error_.clear();
@@ -123,7 +142,7 @@ void Playback::request(const std::filesystem::path &path, size_t target, bool re
     changed_.notify_one();
 }
 
-std::optional<size_t> Playback::lastSecond() {
+std::optional<double> Playback::lastSecond() {
     std::lock_guard lock(mutex_);
     return rate_.lastSecond(Clock::now());
 }
@@ -152,6 +171,8 @@ void Playback::run() {
     unsigned long long active = 0;
     std::unique_ptr<hevc::Stream> stream;
     std::filesystem::path loaded;
+    std::optional<size_t> measuredFps;
+    hevc::Backend lastBackend = hevc::Backend::HiSi;
     for (;;) {
         std::unique_lock lock(mutex_);
         changed_.wait(lock, [&] { return quit_ || generation_ != active; });
@@ -160,14 +181,31 @@ void Playback::run() {
         const auto path = path_;
         const auto target = target_;
         const auto backend = backend_;
+        const bool measure = measure_;
         const bool reload = reopen_;
         reopen_ = false;
         lock.unlock();
         try {
+            if (reload || path != loaded || lastBackend != backend) measuredFps.reset();
+            lastBackend = backend;
             if (reload || !stream || path != loaded) {
                 stream.reset();
                 stream = std::make_unique<hevc::Stream>(path);
                 loaded = path;
+            }
+            if (measure) {
+                try {
+                    measuredFps = measureSecond(*stream, backend, generation_, active);
+                } catch (const std::exception &) {
+                    // A parallel benchmark failure need not prevent ordered playback.
+                    measuredFps.reset();
+                }
+                std::lock_guard guard(mutex_);
+                if (quit_ || generation_ != active) {
+                    measuredFps.reset();
+                    continue;
+                }
+                rate_ = DecodeRate{};
             }
             const auto version = hevc::backendVersion(backend);
             const auto pos = version.find_first_of("0123456789", version.rfind("H265Dec ", 0) == 0 ? 8 : 0);
@@ -178,12 +216,13 @@ void Playback::run() {
             double decodeMs = 0;
             auto start = Clock::now();
             auto consume = [&](const hevc::Picture &picture) {
-                decodeMs += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                const auto work = Clock::now() - start;
+                decodeMs += std::chrono::duration<double, std::milli>(work).count();
                 ++decoded;
                 std::unique_lock guard(mutex_);
                 auto cancelled = [&] { return quit_ || active != generation_; };
                 if (cancelled()) return false;
-                rate_.record(Clock::now());
+                rate_.record(Clock::now(), work);
                 if (picture.number >= target) {
                     changed_.wait(guard, [&] { return cancelled() || pending_.size() < 3; });
                     if (cancelled()) return false;
@@ -203,6 +242,7 @@ void Playback::run() {
                     frame->fps = picture.fps;
                     frame->decoded = decoded;
                     frame->decodeMs = decodeMs;
+                    frame->measuredFps = measuredFps;
                     guard.lock();
                     if (cancelled()) return false;
                     pending_.push_back(std::move(frame));

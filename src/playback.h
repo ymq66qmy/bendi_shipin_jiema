@@ -1,6 +1,7 @@
 #pragma once
 
 #include "decoder.h"
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -17,6 +18,7 @@ struct Surface {
     int width{}, height{}, depth{};
     size_t index{}, total{}, bytes{}, decoded{};
     double fps{}, decodeMs{};
+    std::optional<size_t> measuredFps;
     hevc::Backend backend = hevc::Backend::HiSi;
     std::wstring version;
     std::wstring format;
@@ -24,29 +26,34 @@ struct Surface {
     size_t capacity{};
 };
 
-// Count actual decoder output in disjoint steady-clock seconds. Reading
-// between boundaries does not shorten the current sampling interval.
+// Wall time determines which sample a frame belongs to, but only active
+// decoder time enters the denominator. Exclude presentation and queue waits.
 class DecodeRate {
     using Clock = std::chrono::steady_clock;
     Clock::time_point start_;
     size_t frames_ = 0;
-    std::optional<size_t> previous_;
+    Clock::duration decoding_{};
+    std::optional<double> previous_;
 
 public:
     explicit DecodeRate(Clock::time_point start = Clock::now()) : start_(start) {}
 
-    std::optional<size_t> lastSecond(Clock::time_point now) {
+    std::optional<double> lastSecond(Clock::time_point now) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - start_);
         if (elapsed.count() > 0) {
-            previous_ = elapsed.count() == 1 ? frames_ : 0;
+            previous_.reset();
+            if (elapsed.count() == 1 && decoding_.count() > 0)
+                previous_ = frames_ / std::chrono::duration<double>(decoding_).count();
             frames_ = 0;
+            decoding_ = {};
             start_ += elapsed;
         }
         return previous_;
     }
 
-    void record(Clock::time_point now) {
+    void record(Clock::time_point now, Clock::duration work) {
         lastSecond(now);
+        decoding_ += work;
         ++frames_;
     }
 };
@@ -59,9 +66,9 @@ public:
     explicit Playback(HWND window);
     ~Playback();
     void request(const std::filesystem::path &path, size_t target, bool reopen = false,
-                 hevc::Backend backend = hevc::Backend::HiSi);
+                 hevc::Backend backend = hevc::Backend::HiSi, bool measure = false);
     bool take(std::unique_ptr<Surface> &current);
-    std::optional<size_t> lastSecond();
+    std::optional<double> lastSecond();
     void resetRate();
     std::string error();
 
@@ -74,7 +81,8 @@ private:
     std::filesystem::path path_;
     size_t target_ = 0;
     hevc::Backend backend_ = hevc::Backend::HiSi;
-    unsigned long long generation_ = 0;
+    std::atomic_ullong generation_{0};
+    bool measure_ = false;
     bool reopen_ = false;
     bool quit_ = false;
     std::deque<std::unique_ptr<Surface>> pending_;

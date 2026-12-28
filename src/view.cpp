@@ -136,13 +136,13 @@ struct Canvas {
     }
 
     void details(const Layout &l, const Surface &f, double rate, State state,
-                 std::optional<size_t> decodedLastSecond) {
+                 std::optional<double> estimatedFps, const Text &measurement) {
         const int x = l.w - l.side;
         const int h = l.h - l.bottom - l.top;
         box({x, l.top, l.side, h}, side);
         box({x, l.top, 1, h}, border);
         int y = l.top + 15;
-        int gap = std::clamp((h - 118) / 12, 20, 37);
+        const int gap = l.infoGap();
         auto row = [&](const Text &name, const Text &value, Color ink = paper) {
             label(name, {x + 18, y, 95, gap}, 13, secondary);
             label(value, {x + 102, y, l.side - 122, gap}, 14, ink, StringAlignmentFar, false, true);
@@ -170,7 +170,8 @@ struct Canvas {
         row(L"已解码", std::to_wstring(f.decoded));
         row(L"解码用时", decimal(f.decodeMs, 1) + L" ms");
         row(L"平均解码速度", decimal(1000.0 * f.decoded / std::max(0.001, f.decodeMs), 1) + L" fps");
-        row(L"上秒解码速度", decodedLastSecond ? std::to_wstring(*decodedLastSecond) + L" fps" : L"—", accent);
+        row(L"上秒速度估算", estimatedFps ? decimal(*estimatedFps, 1) + L" fps" : L"—");
+        row(L"满速实测", measurement, accent);
     }
 
     void fpsPicker(const Layout &l, const PlaybackFps &setting, double source, A hot) {
@@ -243,7 +244,7 @@ void Player::paint(HDC output) {
     const int width = client.right, height = client.bottom;
     HDC dc = buffer.acquire(output, width, height);
     if (!dc) return;
-    const bool showInfo = frame && info && l.h >= 540 && l.w >= 805;
+    const bool showInfo = frame && info && l.fitsInfo();
     const int vw = l.w - (showInfo ? l.side : 0);
     const int vh = l.h - l.top - l.bottom;
     {
@@ -251,7 +252,15 @@ void Player::paint(HDC output) {
         c.g.Clear(Color(5, 7, 11));
         auto hot = [&](A a) { return hover == a || pressed == a; };
         if (!frame) c.splash(l, waiting, failure, hot(A::Select));
-        if (showInfo) c.details(l, *frame, fps(), state, decodedLastSecond);
+        if (showInfo) {
+            const Text measurement = measuring ? L"测速中…" : measureFailed ? L"测速失败" :
+                frame->measuredFps ? std::to_wstring(*frame->measuredFps) + L" fps" : L"—";
+            c.details(l, *frame, fps(), state, estimatedFps, measurement);
+            const auto button = l.bounds(A::Measure);
+            c.box(button, hot(A::Measure) && !waiting ? Color(39, 83, 82) : active, 7);
+            c.label(measuring ? L"测速中…" : L"满速测 1 秒", button, 13, waiting ? secondary : accent,
+                    StringAlignmentCenter, true);
+        }
         c.box({0, 0, l.w, l.top}, panel);
         c.box({0, l.top - 1, l.w, 1}, border);
         c.box({25, 16, 32, 32}, accent, 9);

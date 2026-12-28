@@ -14,18 +14,18 @@ void testDecodeRate() {
     using namespace std::chrono_literals;
     const std::chrono::steady_clock::time_point start{};
     DecodeRate counter(start);
-    counter.record(start);
-    counter.record(start + 999ms);
+    counter.record(start + 2ms, 2ms);
+    counter.record(start + 999ms, 3ms);
     require(!counter.lastSecond(start + 999ms), "Published an incomplete second");
-    counter.record(start + 1s);
-    require(counter.lastSecond(start + 1s) == 2, "Frame on boundary counted in the wrong second");
-    require(counter.lastSecond(start + 1999ms) == 2, "Reading changed the sampling interval");
-    require(counter.lastSecond(start + 2070ms) == 1, "Rate includes an older interval");
-    require(counter.lastSecond(start + 3s) == 0, "Timer delay moved the boundary");
-    counter.record(start + 3200ms);
-    counter.record(start + 5500ms);
-    require(counter.lastSecond(start + 5500ms) == 0, "Stale count after idle interval");
-    require(counter.lastSecond(start + 6s) == 1, "Lost first frame after idle interval");
+    counter.record(start + 1s, 10ms);
+    require(counter.lastSecond(start + 1s) == 400, "Expected two frames per five ms of decoder work");
+    require(counter.lastSecond(start + 1999ms) == 400, "Reading changed the sampling interval");
+    require(counter.lastSecond(start + 2070ms) == 100, "Rate includes an older interval");
+    require(!counter.lastSecond(start + 3s), "Timer delay moved the boundary");
+    counter.record(start + 3200ms, 10ms);
+    counter.record(start + 5500ms, 4ms);
+    require(!counter.lastSecond(start + 5500ms), "Stale count after idle interval");
+    require(counter.lastSecond(start + 6s) == 250, "Lost first frame after idle interval");
 }
 } // namespace
 
@@ -99,6 +99,18 @@ int wmain(int argc, wchar_t **argv) try {
     read(248);
     read(249);
     require(frame->total == 250 && frame->width == 480 && frame->depth == 8, "File switch failed");
+    const auto started = std::chrono::steady_clock::now();
+    playback.request(bunny, 90, false, hevc::Backend::HiSi, true);
+    read(90);
+    require(std::chrono::steady_clock::now() - started >= std::chrono::seconds(1),
+            "Full-speed measurement ended too early");
+    require(frame->measuredFps.value_or(0) > 0, "No decoded frames in full-speed test");
+    const auto measured = frame->measuredFps;
+    playback.request(bunny, 4);
+    read(4);
+    require(frame->measuredFps == measured, "Seek lost benchmark result");
+    playback.request(bunny, 12, false, hevc::Backend::HiSi, true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
     playback.request(root / "111.h265", 0);
     for (int n = 0; n < 500 && playback.error().empty(); ++n)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -106,6 +118,7 @@ int wmain(int argc, wchar_t **argv) try {
     playback.request(root / "record.h265", 0);
     read(0);
     require(frame->total == 199 && frame->width == 1920 && frame->fps == 25, "Recovery failed");
+    require(!frame->measuredFps, "New file inherited previous full-speed measurement");
     require(fps.effective(frame->fps) == frame->fps, "Ignored VUI frame rate");
     for (size_t i = 1; i <= 6; ++i) read(i);
     const size_t recordBytes = size_t(frame->width) * frame->height * 4;

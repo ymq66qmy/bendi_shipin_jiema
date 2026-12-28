@@ -29,6 +29,7 @@ Box Layout::bounds(A a) const {
         case A::FFmpeg:   return {w - 360, 15, 86, 34};
         case A::Open:     return {w - 256, 14, 112, 36};
         case A::Info:     return {w - 132, 14, 108, 36};
+        case A::Measure:  return {w - 122, top + 73 + 7 * infoGap(), 102, 28};
         case A::Select:   return {c - 78, middle() + 65, 156, 44};
         case A::Timeline: return {26, h - bottom + 8, w - 52, 24};
         case A::Play:     return {c - 25, y - 25, 50, 50};
@@ -62,6 +63,8 @@ Layout Player::layout() const {
 A Player::hit(int x, int y) const {
     auto l = layout();
     if (l.bounds(A::Fps).contains(x, y)) return A::Fps;
+    if (frame && info && l.fitsInfo() && !waiting && l.bounds(A::Measure).contains(x, y))
+        return A::Measure;
     if (fpsMenu && l.bounds(A::FpsPanel).contains(x, y)) {
         for (A a : {A::FpsDown, A::FpsUp, A::FixedFps, A::SourceFps})
             if (l.bounds(a).contains(x, y)) return a;
@@ -94,10 +97,12 @@ void Player::title() const {
     SetWindowTextW(hwnd, caption.c_str());
 }
 
-void Player::requestFrame(bool reopen) {
+void Player::requestFrame(bool reopen, bool measure) {
     waiting = true;
-    decodedLastSecond.reset();
-    playback.request(path, target, reopen, backend);
+    measuring = measure;
+    measureFailed = false;
+    estimatedFps.reset();
+    playback.request(path, target, reopen, backend, measure);
 }
 
 void Player::open(const std::filesystem::path &file) {
@@ -186,10 +191,10 @@ void Player::selectFps(A a) {
 
 void Player::tick() {
     if (dragging || (!waiting && state != S::Playing)) return;
-    if (state == S::Playing) {
+    if (state == S::Playing && !measuring) {
         const auto speed = playback.lastSecond();
-        if (decodedLastSecond != speed) {
-            decodedLastSecond = speed;
+        if (estimatedFps != speed) {
+            estimatedFps = speed;
             update();
         }
     }
@@ -211,11 +216,16 @@ void Player::tick() {
                 schedule();
                 frame.reset();
                 waiting = false;
+                measuring = false;
                 update();
             }
             break;
         }
         changed = true;
+        if (measuring) {
+            measureFailed = !frame->measuredFps.has_value();
+            measuring = false;
+        }
         if (waiting || now - next > std::chrono::milliseconds(150)) next = now;
         waiting = false;
         target = frame->index;
@@ -252,12 +262,15 @@ void Player::invoke(A a) {
     if (!frame) return;
     const size_t step = size_t(std::max(1.0, std::round(fps() * 5)));
     switch (a) {
+        case A::Measure:
+            if (!waiting) requestFrame(false, true);
+            break;
         case A::Play:
             if (state == S::Playing) state = S::Paused;
             else {
                 if (state == S::Ended) seek(0);
                 playback.resetRate();
-                decodedLastSecond.reset();
+                estimatedFps.reset();
                 state = S::Playing;
                 next = Clock::now();
             }
