@@ -41,4 +41,3 @@ Windows x64，Core i9-13900H（14 核、20 个逻辑处理器），Intel Iris Xe
 | Intel QSV | 665.01 | 737.05 | 2599.21 |
 
 bigbuckbunny 只有一个独立分组。该样本单线程实测 151.30 ms，小包单组默认单线程。record 每帧都有完整参数集和 IDR，test 有 67 组。两者均按可用逻辑处理器数动态分配，默认最多 20 路。可用 `--jobs` 和 `--threads` 复测其他硬件。
-

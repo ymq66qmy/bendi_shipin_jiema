@@ -1,0 +1,340 @@
+#include "player.h"
+
+#include <cmath>
+#include <commdlg.h>
+#include <dwmapi.h>
+#include <objidl.h>
+#include <gdiplus.h>
+#include <shellapi.h>
+#include <windowsx.h>
+
+using A = Action;
+using S = State;
+
+Box Layout::bounds(A a) const {
+    const int c = w / 2, y = baseline();
+    switch (a) {
+        case A::Open:     return {w - 256, 14, 112, 36};
+        case A::Info:     return {w - 132, 14, 108, 36};
+        case A::Select:   return {c - 78, middle() + 65, 156, 44};
+        case A::Timeline: return {26, h - bottom + 8, w - 52, 24};
+        case A::Play:     return {c - 25, y - 25, 50, 50};
+        case A::Back:     return {c - 80, y - 20, 40, 40};
+        case A::Forward:  return {c + 40, y - 20, 40, 40};
+        case A::Stop:     return {c - 128, y - 20, 40, 40};
+        case A::Slower:   return {w - 216, y - 18, 36, 36};
+        case A::Rate:     return {w - 180, y - 18, 62, 36};
+        case A::Faster:   return {w - 118, y - 18, 36, 36};
+        case A::Full:     return {w - 64, y - 20, 40, 40};
+        default:          return {};
+    }
+}
+
+Player::Player(HWND window) : hwnd(window), playback(window) {
+    dpi = GetDpiForWindow(hwnd) / 96.0;
+    DragAcceptFiles(hwnd, TRUE);
+}
+
+void Player::schedule() const {
+    if (state == S::Playing) SetTimer(hwnd, 1, 10, nullptr);
+    else KillTimer(hwnd, 1);
+}
+
+Layout Player::layout() const {
+    RECT r{};
+    GetClientRect(hwnd, &r);
+    return {int(std::round(r.right / dpi)), int(std::round(r.bottom / dpi))};
+}
+
+A Player::hit(int x, int y) const {
+    auto l = layout();
+    for (A a : {A::Open, A::Full, A::Select, A::Info, A::Timeline, A::Stop,
+                A::Play, A::Back, A::Forward, A::Slower, A::Rate, A::Faster}) {
+        if (a == A::Select && (frame || waiting)) continue;
+        if (!frame && a != A::Select && a != A::Open && a != A::Full) continue;
+        if (l.bounds(a).contains(x, y)) return a;
+    }
+    return A::None;
+}
+
+size_t Player::position(int x) const {
+    const Box b = layout().bounds(A::Timeline);
+    const double fraction = std::clamp(double(x - b.x) / b.w, 0.0, 1.0);
+    return frame ? size_t(std::llround(fraction * (frame->total - 1))) : 0;
+}
+
+void Player::title() const {
+    std::wstring caption = L"HEVC 播放器";
+    if (!path.empty()) caption = path.filename().wstring() + L"  —  " + caption;
+    SetWindowTextW(hwnd, caption.c_str());
+}
+
+void Player::open(const std::filesystem::path &file) {
+    if (file.empty()) return;
+    path = file;
+    state = S::Playing;
+    waiting = true;
+    target = 0;
+    dragging = false;
+    failure.clear();
+    frame.reset();
+    title();
+    playback.request(path, 0, true);
+    schedule();
+    update();
+}
+
+void Player::choose() {
+    wchar_t file[32768]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"H.265 / HEVC 视频\0*.h265;*.hevc;*.265\0所有文件\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = std::size(file);
+    ofn.lpstrTitle = L"打开 H.265 视频";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    if (GetOpenFileNameW(&ofn)) open(file);
+}
+
+void Player::seek(size_t index) {
+    if (!frame) return;
+    target = std::min(index, frame->total - 1);
+    if (state == S::Ended || (state == S::Stopped && target)) state = S::Paused;
+    waiting = true;
+    playback.request(path, target);
+    update();
+}
+
+void Player::tick() {
+    if (dragging || (!waiting && state != S::Playing)) return;
+    const auto now = Clock::now();
+    if (!waiting && now < next) return;
+    if (!waiting && frame && frame->index + 1 == frame->total) {
+        state = S::Ended;
+        schedule();
+        update();
+        return;
+    }
+    bool changed = false;
+    do {
+        if (!playback.take(frame)) {
+            if (const auto error = playback.error(); !error.empty()) {
+                failure = L"无法解码此文件";
+                if (error.find("Cannot open") != std::string::npos) failure = L"无法打开文件";
+                state = S::Failed;
+                schedule();
+                frame.reset();
+                waiting = false;
+                update();
+            }
+            break;
+        }
+        changed = true;
+        if (waiting || now - next > std::chrono::milliseconds(150)) next = now;
+        waiting = false;
+        target = frame->index;
+        const auto interval = std::chrono::duration<double>(1.0 / (fps() * rates[rate]));
+        next += std::chrono::duration_cast<Clock::duration>(interval);
+    } while (state == S::Playing && next <= now && frame->index + 1 < frame->total);
+    if (changed) update();
+}
+
+void Player::toggleFull() {
+    if (!full) {
+        placement.length = sizeof(placement);
+        GetWindowPlacement(hwnd, &placement);
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof(monitor);
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor);
+        const auto &r = monitor.rcMonitor;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+    } else {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+        SetWindowPlacement(hwnd, &placement);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    }
+    full = !full;
+    update();
+}
+
+void Player::invoke(A a) {
+    if (a == A::Open || a == A::Select) return choose();
+    if (a == A::Full) return toggleFull();
+    if (!frame) return;
+    const size_t step = size_t(std::max(1.0, std::round(fps() * 5)));
+    switch (a) {
+        case A::Play:
+            if (state == S::Playing) state = S::Paused;
+            else {
+                if (state == S::Ended) seek(0);
+                state = S::Playing;
+                next = Clock::now();
+            }
+            break;
+        case A::Stop: state = S::Stopped; seek(0); break;
+        case A::Back: seek(target > step ? target - step : 0); break;
+        case A::Forward: seek(target + step); break;
+        case A::Slower: rate = std::max(0, rate - 1); break;
+        case A::Faster: rate = std::min(int(rates.size()) - 1, rate + 1); break;
+        case A::Rate: rate = 3; break;
+        case A::Info: info = !info; break;
+        default: break;
+    }
+    if (a == A::Slower || a == A::Faster || a == A::Rate) next = Clock::now();
+    schedule();
+    update();
+}
+
+LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
+    switch (message) {
+        case WM_TIMER: case Playback::ready: tick(); return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            paint(dc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_PRINTCLIENT: paint(reinterpret_cast<HDC>(key)); return 0;
+        case WM_SIZE: update(); return 0;
+        case WM_GETMINMAXINFO: {
+            auto &pt = reinterpret_cast<MINMAXINFO *>(data)->ptMinTrackSize;
+            pt = {LONG(820 * dpi), LONG(596 * dpi)};
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            dpi = HIWORD(key) / 96.0;
+            const auto &r = *reinterpret_cast<RECT *>(data);
+            SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER);
+            return 0;
+        }
+        case WM_DROPFILES: {
+            auto drop = reinterpret_cast<HDROP>(key);
+            wchar_t file[32768]{};
+            DragQueryFileW(drop, 0, file, std::size(file));
+            DragFinish(drop);
+            open(file);
+            return 0;
+        }
+        case WM_KEYDOWN:
+            switch (key) {
+                case 'O': if (GetKeyState(VK_CONTROL) < 0) choose(); break;
+                case VK_SPACE: if (!(data & (1L << 30))) invoke(A::Play); break;
+                case 'S': invoke(A::Stop); break;
+                case 'I': invoke(A::Info); break;
+                case VK_LEFT: invoke(A::Back); break;
+                case VK_RIGHT: invoke(A::Forward); break;
+                case VK_ADD: case VK_OEM_PLUS: invoke(A::Faster); break;
+                case VK_SUBTRACT: case VK_OEM_MINUS: invoke(A::Slower); break;
+                case '0': invoke(A::Rate); break;
+                case 'F': case VK_F11: toggleFull(); break;
+                case VK_ESCAPE: if (full) toggleFull(); break;
+                default: break;
+            }
+            return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(data) == HTCLIENT) {
+                SetCursor(LoadCursorW(nullptr, hover != A::None || dragging ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        case WM_MOUSEMOVE: {
+            TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&t);
+            mouseX = int(std::lround(GET_X_LPARAM(data) / dpi));
+            const auto a = hit(mouseX, int(std::lround(GET_Y_LPARAM(data) / dpi)));
+            if (dragging || a != hover || a == A::Timeline) {
+                hover = a;
+                update();
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE: hover = A::None; update(); return 0;
+        case WM_LBUTTONDBLCLK:
+        case WM_LBUTTONDOWN: {
+            mouseX = int(std::lround(GET_X_LPARAM(data) / dpi));
+            const int y = int(std::lround(GET_Y_LPARAM(data) / dpi));
+            pressed = hit(mouseX, y);
+            if (message == WM_LBUTTONDBLCLK && pressed == A::None && frame &&
+                y > Layout::top && y < layout().h - Layout::bottom) {
+                toggleFull();
+                return 0;
+            }
+            dragging = pressed == A::Timeline;
+            if (pressed != A::None) SetCapture(hwnd);
+            update();
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            mouseX = int(std::lround(GET_X_LPARAM(data) / dpi));
+            const auto a = pressed;
+            const bool wasDragging = dragging;
+            pressed = A::None;
+            dragging = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (wasDragging) seek(position(mouseX));
+            else if (a == hit(mouseX, int(std::lround(GET_Y_LPARAM(data) / dpi)))) invoke(a);
+            return 0;
+        }
+        case WM_CAPTURECHANGED: dragging = false; pressed = A::None; update(); return 0;
+        case WM_DESTROY: KillTimer(hwnd, 1); PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd, message, key, data);
+}
+
+static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
+    auto *player = reinterpret_cast<Player *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!player) return DefWindowProcW(hwnd, message, w, l);
+    return player->handle(message, w, l);
+}
+
+static int run(HINSTANCE instance, int show) {
+    WNDCLASSW wc{};
+    wc.hInstance = instance;
+    wc.lpfnWndProc = windowProc;
+    wc.lpszClassName = L"HevcPlayerWindow";
+    wc.style = CS_DBLCLKS;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    if (!RegisterClassW(&wc)) return 1;
+    RECT area{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
+    const int w = std::min(int(area.right - area.left), MulDiv(1160, GetDpiForSystem(), 96));
+    const int h = std::min(int(area.bottom - area.top), MulDiv(758, GetDpiForSystem(), 96));
+    HWND hwnd = CreateWindowW(wc.lpszClassName, L"HEVC 播放器", WS_OVERLAPPEDWINDOW,
+        (area.left + area.right - w) / 2, (area.top + area.bottom - h) / 2,
+        w, h, nullptr, nullptr, instance, nullptr);
+    if (!hwnd) return 1;
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+    Player player(hwnd);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&player));
+    int argc = 0;
+    auto args = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (args && argc > 1) {
+        if (std::wstring(args[1]) == L"-i") {
+            if (argc > 2) player.open(args[2]);
+        } else player.open(args[1]);
+    }
+    LocalFree(args);
+    ShowWindow(hwnd, show);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    Gdiplus::GdiplusStartupInput startup;
+    ULONG_PTR token{};
+    if (Gdiplus::GdiplusStartup(&token, &startup, nullptr) != Gdiplus::Ok) return 1;
+    const int result = run(instance, show);
+    Gdiplus::GdiplusShutdown(token);
+    return result;
+}

@@ -1,0 +1,295 @@
+#include "player.h"
+#include <objidl.h>
+#include <gdiplus.h>
+#include <cmath>
+#include <cstdio>
+
+namespace {
+using namespace Gdiplus;
+using A = Action;
+using S = State;
+using Text = std::wstring;
+
+const Color panel(20, 25, 34), side(23, 29, 39), border(45, 54, 68);
+const Color paper(238, 244, 250), secondary(154, 169, 188), dim(88, 101, 119);
+const Color accent(73, 223, 194), dark(7, 33, 34), active(31, 59, 62);
+
+Text decimal(double value, int precision = 2) {
+    wchar_t buffer[48];
+    swprintf(buffer, std::size(buffer), L"%.*f", precision, value);
+    return buffer;
+}
+
+Text clockText(double seconds) {
+    int n = int(seconds);
+    wchar_t buffer[48];
+    if (n >= 3600) swprintf(buffer, std::size(buffer), L"%d:%02d:%02d", n / 3600, n / 60 % 60, n % 60);
+    else swprintf(buffer, std::size(buffer), L"%02d:%02d", n / 60, n % 60);
+    return buffer;
+}
+
+struct Canvas {
+    Graphics g;
+    FontFamily family{L"Microsoft YaHei UI"};
+    FontFamily latin{L"Segoe UI"};
+    explicit Canvas(HDC dc, double scale) : g(dc) {
+        g.ScaleTransform(float(scale), float(scale));
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+    }
+
+    void label(const Text &s, Box b, int size, Color ink, StringAlignment align = StringAlignmentNear,
+               bool bold = false, bool numeric = false) {
+        Font font(numeric ? &latin : &family, REAL(size), bold ? FontStyleBold : FontStyleRegular, UnitPixel);
+        SolidBrush brush(ink);
+        StringFormat fmt;
+        fmt.SetFormatFlags(StringFormatFlagsNoWrap);
+        fmt.SetAlignment(align);
+        fmt.SetLineAlignment(StringAlignmentCenter);
+        fmt.SetTrimming(StringTrimmingEllipsisCharacter);
+        g.DrawString(s.c_str(), -1, &font, RectF(REAL(b.x), REAL(b.y), REAL(b.w), REAL(b.h)), &fmt, &brush);
+    }
+
+    void box(Box b, Color color, int radius = 0) {
+        SolidBrush brush(color);
+        if (!radius) {
+            g.FillRectangle(&brush, b.x, b.y, b.w, b.h);
+            return;
+        }
+        GraphicsPath p;
+        int d = radius * 2;
+        p.AddArc(b.x, b.y, d, d, 180, 90);
+        p.AddArc(b.x + b.w - d, b.y, d, d, 270, 90);
+        p.AddArc(b.x + b.w - d, b.y + b.h - d, d, d, 0, 90);
+        p.AddArc(b.x, b.y + b.h - d, d, d, 90, 90);
+        p.CloseFigure();
+        g.FillPath(&brush, &p);
+    }
+
+    void dot(int x, int y, int r, Color color) {
+        SolidBrush brush(color);
+        g.FillEllipse(&brush, x - r, y - r, 2 * r, 2 * r);
+    }
+
+    void line(int x1, int y1, int x2, int y2, Color c, float thickness = 2) {
+        Pen p(c, thickness);
+        p.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+        g.DrawLine(&p, x1, y1, x2, y2);
+    }
+
+    void play(int x, int y, int r, Color color) {
+        Point points[] = {{x - r * 2 / 3, y - r}, {x + r, y}, {x - r * 2 / 3, y + r}};
+        SolidBrush brush(color);
+        g.FillPolygon(&brush, points, 3);
+    }
+
+    void folder(int x, int y, Color color) {
+        Pen p(color, 1.7f);
+        p.SetLineJoin(LineJoinRound);
+        Point pts[] = {{x-9,y-7},{x-2,y-7},{x+1,y-4},{x+9,y-4},{x+9,y+7},{x-9,y+7}};
+        g.DrawPolygon(&p, pts, 6);
+        line(x-9, y-1, x+9, y-1, color, 1.5f);
+    }
+
+    void skip(int x, int y, int dir, Color color) {
+        Pen p(color, 1.8f);
+        g.DrawArc(&p, x - 10, y - 10, 20, 20, dir == 1 ? -54 : -126, dir * 294);
+        line(x, y - 14, x + dir * 4, y - 10, color);
+        line(x, y - 6, x + dir * 4, y - 10, color);
+        label(L"5", {x - 8, y - 9, 16, 18}, 12, color, StringAlignmentCenter, true, true);
+    }
+
+    void splash(const Layout &l, bool waiting, const Text &error, bool hot) {
+        const int x = l.w / 2, y = l.middle();
+        LinearGradientBrush background(Point(0, 0), Point(0, l.h), Color(16, 23, 33), Color(9, 13, 20));
+        g.FillRectangle(&background, 0, l.top, l.w, l.h - l.top - l.bottom);
+        const auto c = error.empty() ? accent : Color(255, 161, 126);
+        const int cy = y - 63;
+        dot(x, cy, 48, Color(21, 41, 48));
+        Pen ring(Color(45, 88, 91), 1.2f);
+        g.DrawEllipse(&ring, x - 48, cy - 48, 96, 96);
+        if (error.empty()) {
+            play(x - 4, cy, 19, c);
+            line(x + 7, cy - 17, x + 20, cy - 6, c, 3);
+            line(x + 20, cy + 6, x + 7, cy + 17, c, 3);
+        } else {
+            line(x, cy - 15, x, cy + 5, c, 4);
+            dot(x, cy + 15, 3, c);
+        }
+        label(waiting ? L"正在读取视频…" : error.empty() ? L"拖放视频到这里" : error,
+              {0, y - 4, l.w, 36}, 21, paper, StringAlignmentCenter, true);
+        label(error.empty() ? L"支持 H.265 裸码流  ·  .h265   .hevc   .265" : L"请选择包含完整参数集和图像帧的 H.265 裸码流",
+              {0, y + 30, l.w, 24}, 14, secondary, StringAlignmentCenter);
+        if (!waiting) {
+            Box b = l.bounds(A::Select);
+            box(b, hot ? Color(114, 240, 216) : accent, 10);
+            folder(x - 39, b.y + 22, dark);
+            label(L"选择文件", {x - 21, b.y, 82, b.h}, 16, dark, StringAlignmentNear, true);
+        }
+    }
+
+    void details(const Layout &l, const Surface &f, double rate, State state) {
+        const int x = l.w - l.side;
+        const int h = l.h - l.bottom - l.top;
+        box({x, l.top, l.side, h}, side);
+        box({x, l.top, 1, h}, border);
+        int y = l.top + 15;
+        int gap = std::clamp((h - 118) / 10, 24, 37);
+        auto row = [&](const Text &name, const Text &value, Color ink = paper) {
+            label(name, {x + 18, y, 95, gap}, 13, secondary);
+            label(value, {x + 102, y, l.side - 122, gap}, 14, ink, StringAlignmentFar, false, true);
+            y += gap;
+        };
+        label(L"视频参数", {x + 18, y, 100, 28}, 15, paper, StringAlignmentNear, true);
+        Text status = state == S::Ended ? L"已结束" : state == S::Paused ? L"已暂停" :
+                      state == S::Stopped ? L"已停止" : L"播放中";
+        dot(l.w - 77, y + 14, 3, accent);
+        label(status, {l.w - 70, y, 50, 28}, 13, accent, StringAlignmentFar);
+        y += 35;
+        row(L"编码", L"H.265 / HEVC");
+        row(L"分辨率", std::to_wstring(f.width) + L" × " + std::to_wstring(f.height));
+        row(f.fps > 0 ? L"帧率" : L"帧率（估算）", decimal(rate) + L" fps");
+        row(L"像素格式", f.format + L"  ·  " + std::to_wstring(f.depth) + L" bit");
+        row(L"文件大小", decimal(f.bytes / 1048576.0) + L" MiB");
+        row(L"当前帧", std::to_wstring(f.index + 1) + L" / " + std::to_wstring(f.total));
+        y += 12;
+        box({x + 21, y, l.side - 42, 1}, border);
+        y += 12;
+        label(L"本次解码", {x + 18, y, 110, 26}, 15, paper, StringAlignmentNear, true);
+        y += 33;
+        row(L"解码器", L"FFmpeg  /  CPU");
+        row(L"已解码", std::to_wstring(f.decoded));
+        row(L"解码用时", decimal(f.decodeMs, 1) + L" ms");
+        row(L"解码速度", decimal(1000.0 * f.decoded / std::max(0.001, f.decodeMs), 1) + L" fps", accent);
+    }
+};
+} // namespace
+
+BackBuffer::~BackBuffer() {
+    if (dc) DeleteDC(dc);
+    if (bitmap) DeleteObject(bitmap);
+}
+
+HDC BackBuffer::acquire(HDC output, int width, int height) {
+    if (!dc) dc = CreateCompatibleDC(output);
+    if (width != w || height != h) {
+        HBITMAP next = CreateCompatibleBitmap(output, width, height);
+        if (!next) return nullptr;
+        SelectObject(dc, next);
+        if (bitmap) DeleteObject(bitmap);
+        bitmap = next;
+        w = width;
+        h = height;
+    }
+    return dc;
+}
+
+void Player::paint(HDC output) {
+    const auto l = layout();
+    if (l.w <= 0 || l.h <= 0) return;
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    const int width = client.right, height = client.bottom;
+    HDC dc = buffer.acquire(output, width, height);
+    if (!dc) return;
+    const bool showInfo = frame && info && l.h >= 540 && l.w >= 805;
+    const int vw = l.w - (showInfo ? l.side : 0);
+    const int vh = l.h - l.top - l.bottom;
+    {
+        Canvas c(dc, dpi);
+        c.g.Clear(Color(5, 7, 11));
+        auto hot = [&](A a) { return hover == a || pressed == a; };
+        if (!frame) c.splash(l, waiting, failure, hot(A::Select));
+        if (showInfo) c.details(l, *frame, fps(), state);
+        c.box({0, 0, l.w, l.top}, panel);
+        c.box({0, l.top - 1, l.w, 1}, border);
+        c.box({25, 16, 32, 32}, accent, 9);
+        c.play(41, 32, 10, dark);
+        c.label(L"HEVC 播放器", {66, 0, 124, l.top}, 17, paper, StringAlignmentNear, true);
+        if (!path.empty()) {
+            c.box({200, 22, 1, 20}, border);
+            c.label(path.filename().wstring(), {217, 0, l.w - 488, l.top}, 14, secondary);
+        }
+        Box b = l.bounds(A::Open);
+        c.box(b, hot(A::Open) ? Color(58, 69, 85) : border, 8);
+        c.folder(b.x + 21, 32, paper);
+        c.label(L"打开文件", {b.x + 37, b.y, 74, b.h}, 14, paper);
+        b = l.bounds(A::Info);
+        c.box(b, hot(A::Info) ? border : showInfo ? active : panel, 8);
+        const Color ic = showInfo ? accent : frame ? paper : dim;
+        Pen p(ic, 1.6f);
+        c.g.DrawEllipse(&p, b.x + 10, 23, 18, 18);
+        c.dot(b.x + 19, 28, 1, ic);
+        c.line(b.x + 19, 32, b.x + 19, 36, ic);
+        c.label(L"媒体信息", {b.x + 34, b.y, 74, b.h}, 14, ic);
+
+        c.box({0, l.h - l.bottom, l.w, l.bottom}, panel);
+        const int cy = l.baseline(), cx = l.w / 2;
+        const Box bar = l.bounds(A::Timeline);
+        int barY = bar.y + bar.h / 2;
+        const size_t pos = dragging ? position(mouseX) : target;
+        double fraction = frame && frame->total > 1 ? double(pos) / (frame->total - 1) : 0;
+        if (state == S::Ended && !dragging) fraction = 1;
+        int px = bar.x + int(fraction * bar.w);
+        c.box({bar.x, barY - 2, bar.w, 4}, Color(52, 63, 79), 2);
+        if (frame) {
+            if (px > bar.x) c.box({bar.x, barY - 2, px - bar.x, 4}, accent);
+            c.dot(px, barY, dragging || hot(A::Timeline) ? 8 : 6, accent);
+        }
+        const double duration = frame ? frame->total / fps() : 0;
+        const auto current = clockText(state == S::Ended && !dragging ? duration : pos / fps());
+        const auto titleColor = frame ? paper : dim;
+        c.label(current, {24, cy - 16, 76, 32}, 16, titleColor, StringAlignmentNear, true, true);
+        const int timeX = current.size() > 5 ? 103 : 82;
+        c.label(L"/   " + clockText(duration), {timeX, cy - 16, 105, 32}, 15, frame ? secondary : dim,
+                StringAlignmentNear, false, true);
+        if (frame && (dragging || hot(A::Timeline))) {
+            const int tip = std::clamp(mouseX - 44, 5, l.w - 93);
+            c.box({tip, barY - 43, 88, 29}, border, 7);
+            c.label(clockText(position(mouseX) / fps()), {tip, barY - 43, 88, 29},
+                    14, paper, StringAlignmentCenter, false, true);
+        }
+        for (A a : {A::Back, A::Forward, A::Stop, A::Full})
+            if (hot(a)) c.box(l.bounds(a), border, 9);
+        c.box({cx - 115, cy - 7, 14, 14}, titleColor, 3);
+        c.skip(cx - 60, cy, -1, titleColor);
+        c.skip(cx + 60, cy, 1, titleColor);
+        c.dot(cx, cy, 25, !frame ? border : hot(A::Play) ? Color(130, 249, 222) : accent);
+        if (state == S::Playing && frame) {
+            c.box({cx - 7, cy - 9, 5, 18}, dark, 2);
+            c.box({cx + 2, cy - 9, 5, 18}, dark, 2);
+        } else c.play(cx, cy, 10, frame ? dark : dim);
+
+        c.box({l.w - 216, cy - 18, 134, 36}, Color(32, 39, 51), 9);
+        for (A a : {A::Slower, A::Rate, A::Faster}) if (hot(a)) c.box(l.bounds(a), border, 8);
+        auto minus = rate == 0 ? dim : titleColor;
+        auto plus = rate == int(rates.size()) - 1 ? dim : titleColor;
+        c.line(l.w - 204, cy, l.w - 192, cy, minus);
+        c.line(l.w - 106, cy, l.w - 94, cy, plus);
+        c.line(l.w - 100, cy - 6, l.w - 100, cy + 6, plus);
+        const wchar_t *rateText[] = {L"0.25×", L"0.5×", L"0.75×", L"1×", L"1.25×", L"1.5×", L"2×", L"3×", L"4×"};
+        c.label(rateText[rate], l.bounds(A::Rate), 15, rate != 3 && frame ? accent : titleColor,
+                StringAlignmentCenter, true, true);
+        for (int sx : {-1, 1}) for (int sy : {-1, 1}) {
+            int k = full ? 4 : 10, step = full ? 6 : -6;
+            int x = l.w - 44 + sx * k, y = cy + sy * k;
+            c.line(x, y, x + sx * step, y, secondary);
+            c.line(x, y, x, y + sy * step, secondary);
+        }
+    }
+    if (frame && vh > 0 && vw > 0) {
+        const double scale = std::min(double(vw) / frame->width, double(vh) / frame->height);
+        const int w = int(frame->width * scale * dpi), h = int(frame->height * scale * dpi);
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = frame->width;
+        bi.bmiHeader.biHeight = -frame->height;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, nullptr);
+        StretchDIBits(dc, (int(vw * dpi) - w) / 2, int(l.top * dpi) + (int(vh * dpi) - h) / 2, w, h,
+                      0, 0, frame->width, frame->height, frame->pixels.get(), &bi, DIB_RGB_COLORS, SRCCOPY);
+    }
+    BitBlt(output, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+}

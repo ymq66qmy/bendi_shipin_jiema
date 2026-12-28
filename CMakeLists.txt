@@ -46,7 +46,18 @@ endfunction()
 
 add_executable(decoder src/benchmark.cpp)
 target_link_libraries(decoder PRIVATE hevc)
-copy_runtime(decoder avcodec avutil swresample)
+copy_runtime(hevc avcodec avutil swresample swscale)
+
+add_library(playback STATIC src/playback.cpp)
+target_link_libraries(playback PUBLIC hevc swscale)
+target_include_directories(playback PUBLIC src)
+add_executable(player WIN32 src/player.cpp src/view.cpp)
+target_compile_definitions(player PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_link_libraries(player PRIVATE playback gdiplus dwmapi shell32 comdlg32)
+# Keep the original command line working for existing launch configurations.
+add_custom_command(TARGET player POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "$<TARGET_FILE:player>" "$<TARGET_FILE_DIR:player>/msvcexplme.exe" VERBATIM)
+add_custom_target(msvcexplme DEPENDS player)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -58,4 +69,8 @@ if(BUILD_TESTING)
     set_tests_properties(verify_test PROPERTIES PASS_REGULAR_EXPRESSION "1280x720.*frames=1648 .*verified=1648")
     add_test(NAME invalid_stream COMMAND decoder -i "${CMAKE_SOURCE_DIR}/111.h265")
     set_tests_properties(invalid_stream PROPERTIES WILL_FAIL TRUE TIMEOUT 10)
+    add_executable(playback_test tests/playback_test.cpp)
+    target_link_libraries(playback_test PRIVATE playback)
+    add_test(NAME playback_seek_and_switch COMMAND playback_test "${CMAKE_SOURCE_DIR}")
+    set_tests_properties(playback_seek_and_switch PROPERTIES TIMEOUT 30)
 endif()

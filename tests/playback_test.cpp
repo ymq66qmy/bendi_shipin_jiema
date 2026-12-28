@@ -1,0 +1,60 @@
+#include "playback.h"
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+
+namespace {
+void require(bool ok, const char *message) {
+    if (!ok) throw std::runtime_error(message);
+}
+} // namespace
+
+int wmain(int argc, wchar_t **argv) try {
+    require(argc == 2, "Expected path to sample directory");
+    const std::filesystem::path root(argv[1]);
+    const auto test = root / "test.h265";
+    const auto bunny = root / "bigbuckbunny_480x272.h265";
+    Playback playback(HWND_MESSAGE);
+    std::unique_ptr<Surface> frame;
+    auto read = [&](size_t index) {
+        for (int n = 0; n < 5000; ++n) {
+            if (playback.take(frame)) {
+                require(frame->index == index, "Stale or out-of-order frame");
+                return;
+            }
+            require(playback.error().empty(), "Unexpected playback error");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        throw std::runtime_error("Timed out waiting for frame");
+    };
+
+    // Compare the rendered pixels after a random seek with uninterrupted playback.
+    playback.request(test, 0);
+    for (size_t i = 0; i <= 44; ++i) read(i);
+    const size_t bytes = size_t(frame->width) * frame->height * 4;
+    std::vector<unsigned char> reference(frame->pixels.get(), frame->pixels.get() + bytes);
+    playback.request(test, 44);
+    read(44);
+    require(frame->total == 1648 && frame->width == 1280 && frame->height == 720, "Wrong metadata");
+    require(!std::memcmp(frame->pixels.get(), reference.data(), bytes), "Incorrect seek picture");
+
+    // Replace a full queue and supersede requests while a worker is active.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    for (size_t i = 0; i < 50; ++i) playback.request(test, i * 31);
+    playback.request(bunny, 248);
+    read(248);
+    read(249);
+    require(frame->total == 250 && frame->width == 480 && frame->depth == 8, "File switch failed");
+    playback.request(root / "111.h265", 0);
+    for (int n = 0; n < 500 && playback.error().empty(); ++n)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    require(!playback.error().empty() && !playback.take(frame), "Bad input accepted");
+    playback.request(root / "record.h265", 0);
+    read(0);
+    require(frame->total == 199 && frame->width == 1920 && frame->fps == 25, "Recovery failed");
+    return 0;
+} catch (const std::exception &e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
+}
