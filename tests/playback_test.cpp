@@ -1,4 +1,5 @@
-#include "player.h"
+#include "playback.h"
+#include "settings.h"
 #include <chrono>
 #include <cstdio>
 #include <cstring>

@@ -121,6 +121,7 @@ void Player::switchDecoder(hevc::Backend selected) {
         return;
     }
     backend = selected;
+    settings.saveDecoder(backend);
     if (!path.empty()) {
         if (state == S::Failed) {
             open(path);
@@ -161,6 +162,7 @@ Player::Clock::duration Player::interval() const {
 
 void Player::selectFps(A a) {
     const double previous = fps();
+    const auto previousSetting = frameRate;
     if (a == A::Fps) {
         fpsMenu = !fpsMenu;
     } else if (a == A::FpsUp || a == A::FpsDown) {
@@ -171,6 +173,9 @@ void Player::selectFps(A a) {
             frameRate.fixed = PlaybackFps::presets[int(a) - int(A::FirstPreset)];
         fpsMenu = false;
     }
+    // A mode change matters even if both modes currently give the same fps.
+    if (previousSetting.followSource != frameRate.followSource || previousSetting.fixed != frameRate.fixed)
+        settings.saveFrameRate(frameRate);
     // Change the presentation clock without restarting the decoder or seeking.
     if (fps() != previous && state == S::Playing) next = Clock::now() + interval();
     update();
