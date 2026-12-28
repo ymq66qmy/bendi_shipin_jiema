@@ -38,6 +38,20 @@ int wmain(int argc, wchar_t **argv) try {
     read(44);
     require(frame->total == 1648 && frame->width == 1280 && frame->height == 720, "Wrong metadata");
     require(!std::memcmp(frame->pixels.get(), reference.data(), bytes), "Incorrect seek picture");
+    require(frame->backend == hevc::Backend::HiSi && !frame->version.empty(), "HiSi must be default");
+#ifdef WITH_FFMPEG
+    // Switch with frames from the previous decoder still in flight.
+    playback.request(test, 44, false, hevc::Backend::FFmpeg);
+    read(44);
+    require(frame->backend == hevc::Backend::FFmpeg && !frame->version.empty(), "FFmpeg switch failed");
+    reference.assign(frame->pixels.get(), frame->pixels.get() + bytes);
+    playback.request(test, 0, false, hevc::Backend::FFmpeg);
+    for (size_t i = 0; i <= 44; ++i) read(i);
+    require(!std::memcmp(frame->pixels.get(), reference.data(), bytes), "Incorrect FFmpeg seek picture");
+    playback.request(test, 44, false, hevc::Backend::HiSi);
+    read(44);
+    require(frame->backend == hevc::Backend::HiSi, "Failed to switch back to HiSi");
+#endif
 
     // Replace a full queue and supersede requests while a worker is active.
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -59,6 +73,11 @@ int wmain(int argc, wchar_t **argv) try {
     playback.request(root / "record.h265", 6);
     read(6);
     require(!std::memcmp(frame->pixels.get(), reference.data(), recordBytes), "All-intra seek mismatch");
+#ifdef WITH_FFMPEG
+    playback.request(root / "record.h265", 6, false, hevc::Backend::FFmpeg);
+    read(6);
+    require(frame->backend == hevc::Backend::FFmpeg && frame->decoded == 1, "Wrong FFmpeg IDR position");
+#endif
     return 0;
 } catch (const std::exception &e) {
     std::fprintf(stderr, "%s\n", e.what());

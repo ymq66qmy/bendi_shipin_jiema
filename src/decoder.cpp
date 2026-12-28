@@ -1,12 +1,11 @@
-#include "decoder.h"
+#include "channel.h"
+#include "sequence.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <cstdlib>
-#include <deque>
 #include <cstdio>
-#include "sequence.h"
 #include <fstream>
 #include <future>
 #include <memory>
@@ -78,15 +77,39 @@ Stream::Stream(const std::filesystem::path &path) {
     if (!sequence_.width) throw runtime_error("Missing HEVC SPS");
     if (!sequence_.fps) sequence_.fps = vpsFps;
     offsets_.push_back(bytes());
+}
 
+const std::vector<size_t> &Stream::groups(Backend backend) const {
     // On all-intra input (record.h265) this SDK produces different pixels
     // after a channel restart even with identical VPS/SPS/PPS. Keep one
     // continuous history for both batch decoding and frame-accurate seeks.
-    if (groups_.size() == size()) groups_.resize(1);
+    static const std::vector<size_t> continuous{0};
+    return backend == Backend::HiSi && groups_.size() == size() ? continuous : groups_;
 }
 
-size_t Stream::restart(size_t frame) const {
-    return *std::prev(std::upper_bound(groups_.begin(), groups_.end(), frame));
+size_t Stream::restart(size_t frame, Backend backend) const {
+    const auto &positions = groups(backend);
+    return *std::prev(std::upper_bound(positions.begin(), positions.end(), frame));
+}
+
+const char *backendName(Backend backend) {
+    return backend == Backend::HiSi ? "HiSi" : "FFmpeg";
+}
+
+std::string backendVersion(Backend backend) {
+    if (backend == Backend::FFmpeg) {
+#ifdef WITH_FFMPEG
+        return ffmpegVersion();
+#else
+        throw runtime_error("FFmpeg disabled in this build");
+#endif
+    }
+    IVIDEO_ALG_VERSION_STRU version{};
+    if (SS_H265D_GetVersion(&version) != IH265D_OK) return "unknown";
+    version.cVersionChar[sizeof(version.cVersionChar) - 1] = 0;
+    version.cReleaseTime[sizeof(version.cReleaseTime) - 1] = 0;
+    return std::string(reinterpret_cast<char *>(version.cVersionChar)) + " (" +
+           reinterpret_cast<char *>(version.cReleaseTime) + ")";
 }
 
 namespace {
@@ -100,14 +123,12 @@ void logMessage(UINT32, IVIDEO_ALG_LOG_LEVEL, INT8 *, ...) {}
     throw runtime_error(msg);
 }
 
-class Decoder {
+class HiSi final : public Channel {
     IH265DEC_HANDLE handle = nullptr;
-    const Sequence &s;
-    std::deque<size_t> pending;
     IH265DEC_OUTARGS out{};
 
 public:
-    Decoder(const Sequence &sequence, unsigned channel, bool multi) : s(sequence) {
+    HiSi(const Sequence &s, unsigned channel, bool multi, const Sink &sink) : Channel(s, sink) {
         IH265D_INIT_PARAM init{};
         init.uiChannelID = channel;
         init.iMaxWidth = s.width;
@@ -126,12 +147,10 @@ public:
         if (rc != IH265D_OK) fail("SS_H265D_Create", rc);
     }
 
-    Decoder(const Decoder &) = delete;
-    ~Decoder() { SS_H265D_Delete(handle); }
+    ~HiSi() override { SS_H265D_Delete(handle); }
 
-    // The SDK may return a prior picture while consuming a new access unit.
-    // Map output to display positions, including reordered pictures on drain.
-    bool submit(const Stream &stream, size_t index, const Sink &sink, Result &result) {
+    bool submit(const Stream &stream, size_t index) override {
+        const auto &s = sequence;
         const bool drain = index == stream.size();
         IH265DEC_INARGS in{};
         in.eDecodeMode = drain ? IH265D_DECODE_END : IH265D_DECODE;
@@ -140,7 +159,6 @@ public:
             if (stream.length(index) > UINT32_MAX) throw runtime_error("Oversize access unit");
             in.uiStreamLen = static_cast<UINT32>(stream.length(index));
             in.uiTimeStamp = index;
-            pending.push_back(index);
         }
 
         for (;;) {
@@ -156,10 +174,10 @@ public:
                 return true;
             }
             if (out.eDecodeStatus == IH265D_STATUS_NO_PICTURE) {
-                if (!drain || !pending.empty()) throw runtime_error("Missing decoded frames");
+                if (!drain) throw runtime_error("Missing decoded frames");
                 return true;
             }
-            if (out.eDecodeStatus != IH265D_STATUS_GETDISPLAY || pending.empty() || out.bIsError)
+            if (out.eDecodeStatus != IH265D_STATUS_GETDISPLAY || out.bIsError)
                 throw runtime_error("Invalid HiSi output picture");
             const auto w = out.uiDecWidth, h = out.uiDecHeight;
             if (!w || !h || w > s.width || h > s.height || out.uiYStride < w ||
@@ -167,29 +185,19 @@ public:
                 !out.pucOutYUV[2] || out.uiBitDepthC != out.uiBitDepthY ||
                 (out.uiBitDepthY != 8 && out.uiBitDepthY != 10))
                 throw runtime_error("Invalid HiSi YUV format");
-            if (!result.frames) {
-                result.width = w;
-                result.height = h;
-                result.fps = s.fps;
-            }
-            ++result.frames;
-            const auto number = pending.front();
-            pending.pop_front();
-            if (sink) {
-                Frame frame{{out.pucOutYUV[0], out.pucOutYUV[1], out.pucOutYUV[2]},
-                            {out.uiYStride, out.uiUVStride, out.uiUVStride},
-                            w, h, out.uiBitDepthY, s.matrix, s.fullRange};
-                if (!sink({frame, number, s.fps})) return false;
-            }
+            Frame frame{{out.pucOutYUV[0], out.pucOutYUV[1], out.pucOutYUV[2]},
+                        {out.uiYStride, out.uiUVStride, out.uiUVStride},
+                        w, h, out.uiBitDepthY, s.matrix, s.fullRange};
+            if (!display(frame)) return false;
         }
     }
 };
 } // namespace
 
 Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start) {
-    if (start >= stream.size() || stream.restart(start) != start)
+    if (start >= stream.size() || stream.restart(start, opt.backend) != start)
         throw runtime_error("Invalid starting picture");
-    const auto &groups = stream.groups();
+    const auto &groups = stream.groups(opt.backend);
     const auto &s = stream.sequence();
     const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
     if (start || (opt.threads && !opt.jobs)) opt.jobs = 1;
@@ -201,29 +209,43 @@ Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start)
         opt.jobs = std::min({cores, budget, 20u});
     }
     opt.jobs = static_cast<unsigned>(std::min<size_t>(opt.jobs, groups.size()));
-    if (!opt.threads) opt.threads = opt.jobs == 1 ? 2 : 1;
+    if (!opt.threads) {
+        opt.threads = 1;
+        if (opt.jobs == 1) {
+            if (opt.backend == Backend::HiSi) opt.threads = 2;
+            else if (stream.bytes() / stream.size() >= 4096) opt.threads = std::min(cores, 12u);
+        }
+    }
 
-    // Each worker keeps its own HiSi channel across independent IDR groups.
+    // Each worker keeps its own channel across independent IDR groups.
     // Retain delayed output until the channel is fully drained at EOF.
     std::atomic_size_t next{opt.jobs};
     std::atomic_bool cancelled{false};
     auto worker = [&](unsigned channel) {
-        Result local{};
-        Decoder decoder(s, channel, opt.threads == 2);
+        std::unique_ptr<Channel> decoder;
+        if (opt.backend == Backend::HiSi) {
+            decoder = std::make_unique<HiSi>(s, channel, opt.threads == 2, sink);
+        } else {
+#ifdef WITH_FFMPEG
+            decoder = makeFFmpeg(s, opt.threads, sink);
+#else
+            throw runtime_error("FFmpeg disabled in this build");
+#endif
+        }
         size_t g = channel;
         for (;;) {
             const size_t first = opt.jobs == 1 ? start : groups[g];
             const size_t end = opt.jobs == 1 || g + 1 == groups.size() ? stream.size() : groups[g + 1];
             for (size_t i = first; i < end; ++i) {
-                if (cancelled || !decoder.submit(stream, i, sink, local)) {
+                if (cancelled || !decoder->push(stream, i)) {
                     cancelled = true;
-                    return local;
+                    return decoder->result;
                 }
             }
             if (opt.jobs == 1 || (g = next.fetch_add(1)) >= groups.size()) break;
         }
-        if (!decoder.submit(stream, stream.size(), sink, local)) cancelled = true;
-        return local;
+        if (!decoder->drain(stream)) cancelled = true;
+        return decoder->result;
     };
     std::vector<std::future<Result>> tasks;
     for (unsigned i = 1; i < opt.jobs; ++i)

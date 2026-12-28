@@ -157,7 +157,7 @@ struct Canvas {
         y += 12;
         label(L"本次解码", {x + 18, y, 110, 26}, 15, paper, StringAlignmentNear, true);
         y += 33;
-        row(L"解码器", L"HiSilicon  H.265");
+        row(L"解码器", (f.backend == hevc::Backend::HiSi ? L"HiSi  " : L"FFmpeg  ") + f.version);
         row(L"已解码", std::to_wstring(f.decoded));
         row(L"解码用时", decimal(f.decodeMs, 1) + L" ms");
         row(L"解码速度", decimal(1000.0 * f.decoded / std::max(0.001, f.decodeMs), 1) + L" fps", accent);
@@ -206,9 +206,24 @@ void Player::paint(HDC output) {
         c.box({25, 16, 32, 32}, accent, 9);
         c.play(41, 32, 10, dark);
         c.label(L"HEVC 播放器", {66, 0, 124, l.top}, 17, paper, StringAlignmentNear, true);
+        int filenameEnd = l.bounds(A::Open).x - 14;
+#ifdef WITH_FFMPEG
+        const Box first = l.bounds(A::HiSi);
+        const Box last = l.bounds(A::FFmpeg);
+        filenameEnd = first.x - 79;
+        c.label(L"解码器", {first.x - 64, 0, 52, l.top}, 14, secondary, StringAlignmentFar);
+        c.box({first.x - 2, first.y - 2, first.w + last.w + 4, first.h + 4}, Color(9, 14, 21), 10);
+        for (A a : {A::HiSi, A::FFmpeg}) {
+            const bool chosen = (a == A::HiSi) == (backend == hevc::Backend::HiSi);
+            const auto area = l.bounds(a);
+            if (chosen || hot(a)) c.box(area, chosen ? active : border, 8);
+            c.label(a == A::HiSi ? L"海思" : L"FFmpeg", area, 14,
+                    chosen ? accent : hot(a) ? paper : secondary, StringAlignmentCenter, chosen);
+        }
+#endif
         if (!path.empty()) {
             c.box({200, 22, 1, 20}, border);
-            c.label(path.filename().wstring(), {217, 0, l.w - 488, l.top}, 14, secondary);
+            c.label(path.filename().wstring(), {217, 0, filenameEnd - 217, l.top}, 14, secondary);
         }
         Box b = l.bounds(A::Open);
         c.box(b, hot(A::Open) ? Color(58, 69, 85) : border, 8);

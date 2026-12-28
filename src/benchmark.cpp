@@ -64,7 +64,7 @@ uint32_t checksum(const hevc::Frame &f) {
 
 void verify(const hevc::Stream &stream, hevc::Options opt) {
     std::vector<uint32_t> reference(stream.size());
-    hevc::decode(stream, {1, 1}, [&](const hevc::Picture &picture) {
+    hevc::decode(stream, {1, 1, opt.backend}, [&](const hevc::Picture &picture) {
         reference[picture.number] = checksum(picture.frame);
         return true;
     });
@@ -87,21 +87,35 @@ int wmain(int argc, wchar_t **argv) try {
     std::filesystem::path path;
     hevc::Options opt;
     bool check = false;
+    bool versionOnly = false;
     unsigned repeat = 1;
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
         if (arg == L"-i" && i + 1 < argc) path = argv[++i];
         else if (arg == L"--jobs" && i + 1 < argc) opt.jobs = number(argv[++i], 20);
-        else if (arg == L"--threads" && i + 1 < argc) opt.threads = number(argv[++i], 2);
+        else if (arg == L"--threads" && i + 1 < argc) opt.threads = number(argv[++i], 32);
+        else if (arg == L"--decoder" && i + 1 < argc) {
+            const std::wstring name = argv[++i];
+            if (name == L"hisi") opt.backend = hevc::Backend::HiSi;
+            else if (name == L"ffmpeg") opt.backend = hevc::Backend::FFmpeg;
+            else throw std::runtime_error("Expected --decoder hisi or ffmpeg");
+        }
+        else if (arg == L"--version") versionOnly = true;
         else if (arg == L"--repeat" && i + 1 < argc) repeat = number(argv[++i], 1000);
         else if (arg == L"--verify") check = true;
         else throw std::runtime_error("Invalid arguments. Run decoder.exe for usage.");
     }
-    if (path.empty()) {
-        std::puts("decoder.exe -i input.h265 [--jobs N] [--threads 1|2] [--repeat N] [--verify]");
+    if (path.empty() && !versionOnly) {
+        std::puts("decoder.exe -i input.h265 [--decoder hisi|ffmpeg] [--jobs N] [--threads N] [--repeat N] [--verify] [--version]");
         return 2;
     }
+    if (opt.backend == hevc::Backend::HiSi && opt.threads > 2)
+        throw std::runtime_error("HiSi supports --threads 1 or 2");
+    if (opt.jobs * opt.threads > 64) throw std::runtime_error("Too many threads");
     SetConsoleOutputCP(CP_UTF8);
+    const auto version = hevc::backendVersion(opt.backend);
+    std::printf("%s %s\n", hevc::backendName(opt.backend), version.c_str());
+    if (versionOnly) return 0;
     const auto start = Clock::now();
     const hevc::Stream stream(path);
     const double read = elapsed(start);
@@ -115,9 +129,9 @@ int wmain(int argc, wchar_t **argv) try {
     std::sort(times.begin(), times.end());
     const double ms = (times[repeat / 2] + times[(repeat - 1) / 2]) * 0.5;
     if (check) verify(stream, opt);
-    std::printf("%s HiSi jobs=%u sdk_mode=%s groups=%zu runs=%u\n",
-                path.filename().u8string().c_str(),
-                result.jobs, result.threads == 2 ? "multi" : "single", stream.groups().size(), repeat);
+    std::printf("%s %s jobs=%u threads=%u groups=%zu runs=%u\n",
+                path.filename().u8string().c_str(), hevc::backendName(opt.backend),
+                result.jobs, result.threads, stream.groups(opt.backend).size(), repeat);
     std::printf("%dx%d frames=%zu decode_ms=%.3f fps=%.2f read_index_ms=%.3f total_ms=%.3f",
                 result.width, result.height, result.frames, ms, 1000 * result.frames / ms,
                 read, read + ms);

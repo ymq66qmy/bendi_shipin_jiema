@@ -1,5 +1,4 @@
 #include "playback.h"
-#include "decoder.h"
 
 #include <chrono>
 #include <stdexcept>
@@ -107,10 +106,12 @@ Playback::~Playback() {
     worker_.join();
 }
 
-void Playback::request(const std::filesystem::path &path, size_t target, bool reopen) {
+void Playback::request(const std::filesystem::path &path, size_t target, bool reopen,
+                       hevc::Backend backend) {
     std::lock_guard lock(mutex_);
     path_ = path;
     target_ = target;
+    backend_ = backend;
     reopen_ = reopen_ || reopen;
     ++generation_;
     error_.clear();
@@ -147,6 +148,7 @@ void Playback::run() {
         active = generation_;
         const auto path = path_;
         const auto target = target_;
+        const auto backend = backend_;
         const bool reload = reopen_;
         reopen_ = false;
         lock.unlock();
@@ -156,6 +158,11 @@ void Playback::run() {
                 stream = std::make_unique<hevc::Stream>(path);
                 loaded = path;
             }
+            const auto version = hevc::backendVersion(backend);
+            const auto pos = version.find_first_of("0123456789", version.rfind("H265Dec ", 0) == 0 ? 8 : 0);
+            const auto number = pos == std::string::npos ? version :
+                version.substr(pos, version.find_first_not_of("0123456789.", pos) - pos);
+            const std::wstring label(number.begin(), number.end());
             size_t decoded = 0;
             double decodeMs = 0;
             auto start = Clock::now();
@@ -177,6 +184,8 @@ void Playback::run() {
                     if (!frame) frame = std::make_unique<Surface>();
                     render(picture.frame, *frame);
                     frame->index = picture.number;
+                    frame->backend = backend;
+                    frame->version = label;
                     frame->total = stream->size();
                     frame->bytes = stream->bytes();
                     frame->fps = picture.fps;
@@ -191,7 +200,8 @@ void Playback::run() {
                 return true;
             };
             // Feed one ordered stream and retain at most three converted frames.
-            hevc::decode(*stream, {1, 2}, consume, stream->restart(target));
+            const unsigned threads = backend == hevc::Backend::HiSi ? 2 : 3;
+            hevc::decode(*stream, {1, threads, backend}, consume, stream->restart(target, backend));
         } catch (const std::exception &e) {
             std::lock_guard guard(mutex_);
             if (active == generation_ && !quit_) {

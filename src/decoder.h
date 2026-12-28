@@ -4,9 +4,14 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace hevc {
+
+enum class Backend { HiSi, FFmpeg };
+const char *backendName(Backend backend);
+std::string backendVersion(Backend backend);
 
 struct Sequence {
     unsigned width = 0, height = 0, depth = 0, references = 0;
@@ -21,8 +26,8 @@ public:
     explicit Stream(const std::filesystem::path &path);
     size_t size() const { return offsets_.size() - 1; }
     size_t bytes() const { return bytes_; }
-    size_t restart(size_t frame) const;
-    const std::vector<size_t> &groups() const { return groups_; }
+    size_t restart(size_t frame, Backend backend = Backend::HiSi) const;
+    const std::vector<size_t> &groups(Backend backend = Backend::HiSi) const;
     const Sequence &sequence() const { return sequence_; }
     const uint8_t *data(size_t i) const { return data_.get() + offsets_[i]; }
     size_t length(size_t i) const { return offsets_[i + 1] - offsets_[i]; }
@@ -37,7 +42,8 @@ private:
 
 struct Options {
     unsigned jobs = 0;    // independent GOPs, 0 = auto
-    unsigned threads = 0; // HiSi mode: 0 = auto, 1 = single, 2 = multi
+    unsigned threads = 0; // 0 = auto. HiSi: 1 single, 2 multi. FFmpeg: frame threads.
+    Backend backend = Backend::HiSi;
 };
 
 struct Frame {

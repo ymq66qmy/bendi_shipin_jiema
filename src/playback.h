@@ -1,5 +1,6 @@
 #pragma once
 
+#include "decoder.h"
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
@@ -14,6 +15,8 @@ struct Surface {
     int width{}, height{}, depth{};
     size_t index{}, total{}, bytes{}, decoded{};
     double fps{}, decodeMs{};
+    hevc::Backend backend = hevc::Backend::HiSi;
+    std::wstring version;
     std::wstring format;
     std::unique_ptr<unsigned char[]> pixels;
     size_t capacity{};
@@ -26,7 +29,8 @@ public:
     static constexpr UINT ready = WM_APP + 1;
     explicit Playback(HWND window);
     ~Playback();
-    void request(const std::filesystem::path &path, size_t target, bool reopen = false);
+    void request(const std::filesystem::path &path, size_t target, bool reopen = false,
+                 hevc::Backend backend = hevc::Backend::HiSi);
     bool take(std::unique_ptr<Surface> &current);
     std::string error();
 
@@ -38,6 +42,7 @@ private:
     std::condition_variable changed_;
     std::filesystem::path path_;
     size_t target_ = 0;
+    hevc::Backend backend_ = hevc::Backend::HiSi;
     unsigned long long generation_ = 0;
     bool reopen_ = false;
     bool quit_ = false;

@@ -14,6 +14,8 @@ using S = State;
 Box Layout::bounds(A a) const {
     const int c = w / 2, y = baseline();
     switch (a) {
+        case A::HiSi:     return {w - 426, 15, 66, 34};
+        case A::FFmpeg:   return {w - 360, 15, 86, 34};
         case A::Open:     return {w - 256, 14, 112, 36};
         case A::Info:     return {w - 132, 14, 108, 36};
         case A::Select:   return {c - 78, middle() + 65, 156, 44};
@@ -48,6 +50,10 @@ Layout Player::layout() const {
 
 A Player::hit(int x, int y) const {
     auto l = layout();
+#ifdef WITH_FFMPEG
+    for (A a : {A::HiSi, A::FFmpeg})
+        if (l.bounds(a).contains(x, y)) return a;
+#endif
     for (A a : {A::Open, A::Full, A::Select, A::Info, A::Timeline, A::Stop,
                 A::Play, A::Back, A::Forward, A::Slower, A::Rate, A::Faster}) {
         if (a == A::Select && (frame || waiting)) continue;
@@ -79,8 +85,30 @@ void Player::open(const std::filesystem::path &file) {
     failure.clear();
     frame.reset();
     title();
-    playback.request(path, 0, true);
+    playback.request(path, 0, true, backend);
     schedule();
+    update();
+}
+
+void Player::switchDecoder(hevc::Backend selected) {
+    if (backend == selected) return;
+    try {
+        // Check the optional runtime before discarding a working queue.
+        hevc::backendVersion(selected);
+    } catch (const std::exception &) {
+        MessageBoxW(hwnd, L"无法加载 FFmpeg，请检查程序旁的 ffmpeg 目录。当前解码器保持不变。",
+                    L"解码器不可用", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    backend = selected;
+    if (!path.empty()) {
+        if (state == S::Failed) {
+            open(path);
+            return;
+        }
+        waiting = true;
+        playback.request(path, target, false, backend);
+    }
     update();
 }
 
@@ -102,7 +130,7 @@ void Player::seek(size_t index) {
     target = std::min(index, frame->total - 1);
     if (state == S::Ended || (state == S::Stopped && target)) state = S::Paused;
     waiting = true;
-    playback.request(path, target);
+    playback.request(path, target, false, backend);
     update();
 }
 
@@ -160,6 +188,8 @@ void Player::toggleFull() {
 }
 
 void Player::invoke(A a) {
+    if (a == A::HiSi) return switchDecoder(hevc::Backend::HiSi);
+    if (a == A::FFmpeg) return switchDecoder(hevc::Backend::FFmpeg);
     if (a == A::Open || a == A::Select) return choose();
     if (a == A::Full) return toggleFull();
     if (!frame) return;
@@ -225,6 +255,12 @@ LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
                 case VK_SPACE: if (!(data & (1L << 30))) invoke(A::Play); break;
                 case 'S': invoke(A::Stop); break;
                 case 'I': invoke(A::Info); break;
+#ifdef WITH_FFMPEG
+                case 'D':
+                    if (!(data & (1L << 30)))
+                        invoke(backend == hevc::Backend::HiSi ? A::FFmpeg : A::HiSi);
+                    break;
+#endif
                 case VK_LEFT: invoke(A::Back); break;
                 case VK_RIGHT: invoke(A::Forward); break;
                 case VK_ADD: case VK_OEM_PLUS: invoke(A::Faster); break;

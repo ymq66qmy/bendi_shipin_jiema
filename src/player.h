@@ -4,7 +4,7 @@
 #include <array>
 #include <chrono>
 
-enum class Action { None, Open, Select, Info, Timeline, Stop, Back, Play, Forward, Slower, Rate, Faster, Full };
+enum class Action { None, Open, Select, HiSi, FFmpeg, Info, Timeline, Stop, Back, Play, Forward, Slower, Rate, Faster, Full };
 enum class State { Empty, Playing, Paused, Stopped, Ended, Failed };
 
 struct Box {
@@ -48,6 +48,7 @@ private:
     std::filesystem::path path;
     std::unique_ptr<Surface> frame;
     State state = State::Empty;
+    hevc::Backend backend = hevc::Backend::HiSi;
     double dpi = 1;
     int rate = 3;
     bool info = true, full = false, dragging = false, waiting = false;
@@ -66,6 +67,7 @@ private:
     void schedule() const;
     void update() const { InvalidateRect(hwnd, nullptr, FALSE); }
     void choose();
+    void switchDecoder(hevc::Backend selected);
     void tick();
     void invoke(Action action);
     void seek(size_t index);
