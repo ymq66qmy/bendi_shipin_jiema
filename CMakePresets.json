@@ -11,10 +11,9 @@
       "displayName": "MinGW GCC (Debug)",
       "description": "用 PATH 里的 gcc/g++ 与 mingw32-make 构建，避免 CMake 在无 VS 环境默认选 NMake",
       "generator": "MinGW Makefiles",
-      "binaryDir": "${sourceDir}/build",
+      "binaryDir": "${sourceDir}/build-debug",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_C_COMPILER": "gcc",
         "CMAKE_CXX_COMPILER": "g++"
       }
     },

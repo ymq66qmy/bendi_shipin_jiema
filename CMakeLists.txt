@@ -1,49 +1,61 @@
 cmake_minimum_required(VERSION 3.28)
-project(msvcexplme C CXX)
-
-set(CMAKE_C_STANDARD 11)
+project(hevc_player LANGUAGES CXX)
+if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "This project targets Windows x64")
+endif()
 set(CMAKE_CXX_STANDARD 17)
-include_directories(${PROJECT_SOURCE_DIR}/Windows/10bit_version/include)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(FFMPEG_ROOT "${CMAKE_SOURCE_DIR}/build-ffmpeg" CACHE PATH "FFmpeg shared development package")
+if(NOT EXISTS "${FFMPEG_ROOT}/include/libavcodec/avcodec.h")
+    if(NOT FFMPEG_ROOT STREQUAL "${CMAKE_SOURCE_DIR}/build-ffmpeg")
+        message(FATAL_ERROR "Set FFMPEG_ROOT to the unpacked FFmpeg shared development package")
+    endif()
+    include(cmake/ffmpeg.cmake)
+endif()
+add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+if(MSVC)
+    add_compile_options(/utf-8 /W4)
+else()
+    add_compile_options(-Wall -Wextra)
+    add_link_options(-municode)
+endif()
 
+add_library(hevc src/decoder.cpp)
+target_include_directories(hevc SYSTEM PUBLIC "${FFMPEG_ROOT}/include")
+target_link_directories(hevc PUBLIC "${FFMPEG_ROOT}/lib")
+target_link_libraries(hevc PUBLIC avcodec avutil)
+function(copy_runtime target)
+    if(MINGW)
+        get_filename_component(bindir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        foreach(name libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll)
+            if(EXISTS "${bindir}/${name}")
+                add_custom_command(TARGET ${target} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${bindir}/${name}" "$<TARGET_FILE_DIR:${target}>" VERBATIM)
+            endif()
+        endforeach()
+    endif()
+    foreach(lib IN LISTS ARGN)
+        file(GLOB dll "${FFMPEG_ROOT}/bin/${lib}-*.dll")
+        if(NOT dll)
+            message(FATAL_ERROR "Missing FFmpeg runtime: ${lib}")
+        endif()
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${dll} "$<TARGET_FILE_DIR:${target}>" VERBATIM)
+    endforeach()
+endfunction()
 
-link_directories(${PROJECT_SOURCE_DIR}/Windows/10bit_version/Library/x64/dll)
-#set(OpenCV_DIR "E:/opencv/opencv/build/x64/vc16/lib")
-find_package(OpenCV REQUIRED)
-# 包含OpenCV的头文件
-include_directories(${OpenCV_INCLUDE_DIRS})
-#打印调试信息
-MESSAGE(STATUS "Project: ${PROJECT_NAME}")
-MESSAGE(STATUS "OpenCV library status:")
-MESSAGE(STATUS "    version: ${OpenCV_VERSION}")
-MESSAGE(STATUS "    libraries: ${OpenCV_LIBS}")
-MESSAGE(STATUS "    include path: ${OpenCV_INCLUDE_DIRS}")
-add_executable(msvcexplme main.c
-        convert_rgb.cpp
-        )
+add_executable(decoder src/benchmark.cpp)
+target_link_libraries(decoder PRIVATE hevc)
+copy_runtime(decoder avcodec avutil swresample)
 
-target_link_libraries(msvcexplme SS_H265dec_Win64D
-        ${OpenCV_LIBS} )
-#target_link_libraries(msvcexplme "${PROJECT_SOURCE_DIR}/Windows/10bit_version/Library/x64/dll/SS_H265dec_Win64D.lib")
-configure_file(
-        ${PROJECT_SOURCE_DIR}/Windows/10bit_version/Library/x64/dll/SS_H265dec_Win64D.dll
-        ${CMAKE_BINARY_DIR}/SS_H265dec_Win64D.dll
-        COPYONLY
-)
-## 编译为共享库（DLL）
-#add_library(msvcexplme_dll SHARED
-#        main.c
-#        convert_rgb.cpp
-#)
-#
-## 链接依赖库
-#target_link_libraries(msvcexplme_dll
-#        SS_H265dec_Win64D  # H265解码器库
-#        ${OpenCV_LIBS}     # OpenCV库
-#)
-## 设置输出名称和后缀
-## 输出配置：去掉lib前缀，强制.dll后缀
-#set_target_properties(msvcexplme_dll PROPERTIES
-#        PREFIX ""
-#        SUFFIX ".dll"
-#        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/
-#)
+include(CTest)
+if(BUILD_TESTING)
+    foreach(sample IN ITEMS bigbuckbunny_480x272 record test)
+        add_test(NAME verify_${sample} COMMAND decoder --verify -i "${CMAKE_SOURCE_DIR}/${sample}.h265")
+    endforeach()
+    set_tests_properties(verify_bigbuckbunny_480x272 PROPERTIES PASS_REGULAR_EXPRESSION "480x272.*frames=250 .*verified=250")
+    set_tests_properties(verify_record PROPERTIES PASS_REGULAR_EXPRESSION "1920x1080.*frames=199 .*verified=199")
+    set_tests_properties(verify_test PROPERTIES PASS_REGULAR_EXPRESSION "1280x720.*frames=1648 .*verified=1648")
+    add_test(NAME invalid_stream COMMAND decoder -i "${CMAKE_SOURCE_DIR}/111.h265")
+    set_tests_properties(invalid_stream PROPERTIES WILL_FAIL TRUE TIMEOUT 10)
+endif()
