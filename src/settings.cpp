@@ -6,6 +6,10 @@
 #include <windows.h>
 
 namespace {
+std::wstring adapterKey(size_t i) {
+    return i == 0 ? L"Adapter" : L"Adapter" + std::to_wstring(i + 1);
+}
+
 std::filesystem::path localAppData() {
     const auto *root = _wgetenv(L"LOCALAPPDATA");
     return root ? root : L"";
@@ -36,14 +40,25 @@ void PlayerSettings::write(const wchar_t *key, const wchar_t *value) const {
 hevc::Backend PlayerSettings::decoder() const {
 #ifdef WITH_FFMPEG
     const auto mode = read(L"Decoder");
-    if (mode == L"ffmpeg" || mode == L"ffmpeg-plain" || mode == L"gpu") {
+    if (mode == L"ffmpeg" || mode == L"ffmpeg-plain" || mode == L"gpu" || mode == L"hybrid") {
         try {
             hevc::backendVersion(hevc::Backend::FFmpeg);
             if (mode == L"ffmpeg-plain") return hevc::Backend::FFmpegPlain;
-            if (mode == L"gpu") {
-                const auto id = read(L"Adapter");
-                for (const auto &gpu : hevc::gpuAdapters())
-                    if (gpu.id == id && gpu.supports()) return {hevc::Backend::D3D11, gpu.index};
+            if (mode == L"gpu" || mode == L"hybrid") {
+                const auto count = read(L"AdapterCount");
+                const size_t n = count.empty() ? 1 : std::stoul(count);
+                const auto &devices = hevc::gpuAdapters();
+                if (n > devices.size() || !n) return hevc::Backend::FFmpeg;
+                hevc::Backend selected(mode == L"hybrid" ? hevc::Backend::Hybrid : hevc::Backend::D3D11);
+                for (size_t i = 0; i < n; ++i) {
+                    const auto id = read(adapterKey(i).c_str());
+                    auto found = std::find_if(devices.begin(), devices.end(),
+                                              [&](const auto &gpu) { return gpu.id == id; });
+                    if (found == devices.end()) return hevc::Backend::FFmpeg;
+                    selected.adapters.push_back(found->index);
+                }
+                std::sort(selected.adapters.begin(), selected.adapters.end());
+                if (selected.supports()) return selected;
             }
             return hevc::Backend::FFmpeg;
         } catch (const std::exception &) {
@@ -66,10 +81,11 @@ PlaybackFps PlayerSettings::frameRate() const {
 
 void PlayerSettings::saveDecoder(hevc::Backend backend) const {
     if (backend.gpu()) {
-        if (const auto *gpu = hevc::gpuAdapter(backend.adapter)) {
-            write(L"Adapter", gpu->id.c_str());
-            write(L"Decoder", L"gpu");
-        }
+        if (!backend.supports()) return;
+        for (size_t i = 0; i < backend.adapters.size(); ++i)
+            write(adapterKey(i).c_str(), hevc::gpuAdapter(backend.adapters[i])->id.c_str());
+        write(L"AdapterCount", std::to_wstring(backend.adapters.size()).c_str());
+        write(L"Decoder", backend.mode == hevc::Backend::Hybrid ? L"hybrid" : L"gpu");
         return;
     }
     write(L"Decoder", backend == hevc::Backend::FFmpegPlain ? L"ffmpeg-plain" :

@@ -15,7 +15,7 @@ enum class State { Empty, Playing, Paused, Stopped, Ended, Failed };
 
 struct CpuChoice {
     Action action;
-    hevc::Backend backend;
+    hevc::Backend::Mode backend;
     const wchar_t *label, *detail;
 };
 inline constexpr CpuChoice cpuChoices[] = {
@@ -33,15 +33,16 @@ struct Box {
 
 struct Layout {
     int w, h;
+    bool hybrid = false;
     static constexpr int top = 64, bottom = 116, side = 264;
     static constexpr int cpuTop = 96, gpuTop = cpuTop + 40 * int(std::size(cpuChoices)) + 42;
     int baseline() const { return h - 48; }
     int middle() const { return top + (h - top - bottom) / 2; }
     bool fitsInfo() const { return h >= 540 && w >= 805; }
     size_t gpuRows() const {
-        return std::min(hevc::gpuAdapters().size(), size_t(std::max(1, (h - gpuTop - 20) / 54)));
+        return std::min(hevc::gpuChoices().size(), size_t(std::max(1, (h - gpuTop - 20) / 54)));
     }
-    int infoGap() const { return std::clamp((h - top - bottom - 118) / 13, 18, 37); }
+    int infoGap() const { return std::clamp((h - top - bottom - 118) / (hybrid ? 14 : 13), 18, 37); }
     Box bounds(Action a) const;
 };
 
@@ -104,6 +105,7 @@ private:
     void requestFrame(bool reopen = false, bool measure = false);
     void switchDecoder(hevc::Backend selected);
     void cycleDecoder();
+    bool available(const hevc::Backend &choice) const;
     void showNotice(const wchar_t *text);
     void tick();
     void invoke(Action action);

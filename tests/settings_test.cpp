@@ -42,6 +42,15 @@ int wmain() try {
         const Backend hardware{Backend::D3D11, gpu.index};
         settings.saveDecoder(hardware);
         require(PlayerSettings(root).decoder() == hardware, "Wrong GPU restored");
+        const Backend hybrid{Backend::Hybrid, gpu.index};
+        settings.saveDecoder(hybrid);
+        require(PlayerSettings(root).decoder() == hybrid, "Hybrid mode lost its GPU");
+    }
+    for (const auto &choice : hevc::gpuChoices()) {
+        if (choice.adapters.size() < 2) continue;
+        settings.saveDecoder(choice);
+        require(PlayerSettings(root).decoder() == choice, "Multi-GPU selection lost");
+        break;
     }
     require(WritePrivateProfileStringW(L"Playback", L"Decoder", L"gpu", file.c_str()), "Cannot save GPU mode");
     require(WritePrivateProfileStringW(L"Playback", L"Adapter", L"removed", file.c_str()), "Cannot save adapter");

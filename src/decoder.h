@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -10,13 +11,17 @@
 namespace hevc {
 
 struct Backend {
-    enum Mode { HiSi, FFmpeg, FFmpegPlain, D3D11 };
+    enum Mode { HiSi, FFmpeg, FFmpegPlain, D3D11, Hybrid };
     Mode mode;
-    int adapter; // DXGI index, only for D3D11
-    constexpr Backend(Mode m = HiSi, int index = -1) : mode(m), adapter(index) {}
-    bool gpu() const { return mode == D3D11; }
-    bool operator==(Backend other) const { return mode == other.mode && adapter == other.adapter; }
-    bool operator!=(Backend other) const { return !(*this == other); }
+    std::vector<int> adapters; // unique DXGI indices, in enumeration order
+    Backend(Mode m = HiSi) : mode(m) {}
+    Backend(Mode m, int index) : mode(m), adapters{index} {}
+    bool gpu() const { return mode == D3D11 || mode == Hybrid; }
+    bool combined() const { return mode == Hybrid || adapters.size() > 1; }
+    size_t lanes() const { return adapters.size() + (mode != D3D11); }
+    bool supports(unsigned depth = 0) const;
+    bool operator==(const Backend &other) const { return mode == other.mode && adapters == other.adapters; }
+    bool operator!=(const Backend &other) const { return !(*this == other); }
 };
 
 struct GpuAdapter {
@@ -29,6 +34,7 @@ struct GpuAdapter {
     }
 };
 const std::vector<GpuAdapter> &gpuAdapters();
+const std::vector<Backend> &gpuChoices();
 const GpuAdapter *gpuAdapter(int index);
 const char *backendName(Backend backend);
 std::string backendVersion(Backend backend);
@@ -49,11 +55,13 @@ public:
     size_t restart(size_t frame, Backend backend = Backend::HiSi) const;
     const std::vector<size_t> &groups(Backend backend = Backend::HiSi) const;
     const Sequence &sequence() const { return sequence_; }
+    bool repeatable() const { return firstIsIdr_; }
     const uint8_t *data(size_t i) const { return data_.get() + offsets_[i]; }
     size_t length(size_t i) const { return offsets_[i + 1] - offsets_[i]; }
 
 private:
     Sequence sequence_;
+    bool firstIsIdr_ = false;
     size_t bytes_;
     std::unique_ptr<uint8_t[]> data_;
     std::vector<size_t> offsets_;
@@ -64,6 +72,8 @@ struct Options {
     unsigned jobs = 0;    // independent GOPs, 0 = auto
     unsigned threads = 0; // 0 = auto. HiSi: 1 single, 2 multi. FFmpeg: frame threads.
     Backend backend = Backend::HiSi;
+    bool ordered = false; // serialize combined playback in display order
+    std::chrono::steady_clock::time_point until{}; // continuous throughput test only
 };
 
 struct Frame {
@@ -77,6 +87,7 @@ struct Picture {
     const Frame &frame;
     size_t number;       // zero-based display order
     double fps;          // zero when the bitstream has no timing information
+    int adapter = -1;    // -1 for CPU
 };
 
 // Called in display order within a job. A frame is valid only during the call.
@@ -87,6 +98,7 @@ struct Result {
     size_t frames = 0;
     double fps = 0;
     unsigned jobs = 0, threads = 0;
+    size_t gpuFrames = 0;
 };
 
 Result decode(const Stream &stream, Options options, const Sink &sink = {},

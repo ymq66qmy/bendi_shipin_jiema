@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
@@ -70,7 +72,9 @@ Stream::Stream(const std::filesystem::path &path) {
         if (!first) continue;
         // Only IDR pictures with their own VPS/SPS/PPS can start a fresh decoder.
         // CRA and dependent slices must stay with the preceding group.
-        if (offsets_.empty() || ((type == 19 || type == 20) && headers == 7))
+        const bool independent = (type == 19 || type == 20) && headers == 7;
+        if (offsets_.empty()) firstIsIdr_ = independent;
+        if (offsets_.empty() || independent)
             groups_.push_back(offsets_.size());
         offsets_.push_back(begin);
         haveSlice = true;
@@ -97,6 +101,8 @@ size_t Stream::restart(size_t frame, Backend backend) const {
 }
 
 const char *backendName(Backend backend) {
+    if (backend.mode == Backend::Hybrid) return "FFmpeg CPU + D3D11VA";
+    if (backend.adapters.size() > 1) return "FFmpeg multi-GPU";
     if (backend.gpu()) return "FFmpeg D3D11VA";
     if (backend == Backend::FFmpegPlain) return "FFmpeg plain";
     return backend == Backend::HiSi ? "HiSi" : "FFmpeg";
@@ -115,13 +121,58 @@ const GpuAdapter *gpuAdapter(int index) {
     return nullptr;
 }
 
+bool Backend::supports(unsigned depth) const {
+    if (!gpu()) return true;
+    bool main = true, main10 = true;
+    int previous = -1;
+    for (int index : adapters) {
+        const auto *device = gpuAdapter(index);
+        if (!device || index <= previous) return false;
+        previous = index;
+        main &= device->main;
+        main10 &= device->main10;
+    }
+    return !adapters.empty() && (depth == 8 ? main : depth == 10 ? main10 : main || main10);
+}
+
+const std::vector<Backend> &gpuChoices() {
+    static const auto choices = [] {
+        std::vector<Backend> list;
+        Backend all(Backend::D3D11);
+        for (const auto &gpu : gpuAdapters()) {
+            list.emplace_back(Backend::D3D11, gpu.index);
+            if (gpu.supports()) all.adapters.push_back(gpu.index);
+        }
+        // Keep large workstations usable without building an exponential menu.
+        // Explicit --adapter arguments can always select an arbitrary subset.
+        const auto count = all.adapters.size();
+        const size_t limit = count > 10 ? 2 : count;
+        auto add = [&](Backend selection) {
+            if (!selection.supports()) return;
+            if (selection.adapters.size() > 1) list.push_back(selection);
+            selection.mode = Backend::Hybrid;
+            list.push_back(selection);
+        };
+        Backend selection(Backend::D3D11);
+        auto combinations = [&](auto &self, size_t first, size_t need) -> void {
+            if (!need) return add(selection);
+            for (size_t i = first; i + need <= count; ++i) {
+                selection.adapters.push_back(all.adapters[i]);
+                self(self, i + 1, need - 1);
+                selection.adapters.pop_back();
+            }
+        };
+        for (size_t n = 1; n <= limit; ++n) combinations(combinations, 0, n);
+        if (count > limit) add(all);
+        return list;
+    }();
+    return choices;
+}
+
 std::string backendVersion(Backend backend) {
     if (backend != Backend::HiSi) {
 #ifdef WITH_FFMPEG
-        if (backend.gpu()) {
-            const auto *gpu = gpuAdapter(backend.adapter);
-            if (!gpu || !gpu->supports()) throw runtime_error("No HEVC-capable D3D11 adapter selected");
-        }
+        if (backend.gpu() && !backend.supports()) throw runtime_error("No compatible HEVC adapter selection");
         return ffmpegVersion();
 #else
         throw runtime_error("FFmpeg disabled in this build");
@@ -218,30 +269,33 @@ public:
 } // namespace
 
 Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start) {
-    if (start >= stream.size() || stream.restart(start, opt.backend) != start)
-        throw runtime_error("Invalid starting picture");
     const auto &groups = stream.groups(opt.backend);
     const auto &s = stream.sequence();
+    const auto first = std::lower_bound(groups.begin(), groups.end(), start);
+    if (first == groups.end() || *first != start) throw runtime_error("Invalid starting picture");
+    const size_t firstGroup = size_t(first - groups.begin());
+    const size_t remaining = groups.size() - firstGroup;
+    const bool hybrid = opt.backend.mode == Backend::Hybrid;
     if (opt.backend == Backend::FFmpegPlain) {
         if (opt.jobs > 1 || opt.threads > 1)
             throw runtime_error("FFmpeg plain uses a single job and a single decoder thread");
         opt.jobs = opt.threads = 1;
     } else if (opt.backend.gpu()) {
-        const auto *gpu = gpuAdapter(opt.backend.adapter);
-        if (!gpu || !gpu->supports(s.depth)) throw runtime_error("GPU does not support this HEVC profile");
-        if (opt.jobs > 1 || opt.threads > 1) throw runtime_error("GPU mode uses one decoder session");
-        opt.jobs = opt.threads = 1;
-    }
+        if (!opt.backend.supports(s.depth)) throw runtime_error("Unsupported GPU selection or HEVC profile");
+        if (groups.size() < opt.backend.lanes()) throw runtime_error("Not enough independent IDR groups");
+        if (opt.jobs > 1 || opt.threads > 1) throw runtime_error("GPU and hybrid parallelism is automatic");
+        opt.jobs = opt.ordered || !hybrid ? unsigned(opt.backend.lanes()) : 0;
+        opt.threads = 1;
+    } else if (start || (opt.threads && !opt.jobs)) opt.jobs = 1;
+
     const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
-    if (start || (opt.threads && !opt.jobs)) opt.jobs = 1;
     if (!opt.jobs) {
-        // Bound concurrent HiSi picture buffers on high-resolution streams.
         const size_t perChannel = (32u << 20) + size_t(s.width + 256) * (s.height + 256)
             * (s.depth > 8 ? 3 : 2) * (s.references + 8);
         const auto budget = std::max(1u, unsigned((1536u << 20) / perChannel));
-        opt.jobs = std::min({cores, budget, 20u});
+        opt.jobs = std::max(unsigned(opt.backend.lanes()), std::min({cores, budget, 20u}));
     }
-    opt.jobs = static_cast<unsigned>(std::min<size_t>(opt.jobs, groups.size()));
+    opt.jobs = static_cast<unsigned>(std::min<size_t>(opt.jobs, remaining));
     if (!opt.threads) {
         opt.threads = 1;
         if (opt.jobs == 1) {
@@ -250,43 +304,89 @@ Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start)
         }
     }
 
-    // Each worker keeps its own channel across independent IDR groups.
-    // Retain delayed output until the channel is fully drained at EOF.
-    std::atomic_size_t next{opt.jobs};
+    using Clock = std::chrono::steady_clock;
+    const bool timed = opt.until != Clock::time_point{};
+    // A fresh, self-contained IDR lets the next pass begin on an idle worker
+    // without draining/reopening every decoder at the file boundary.
+    const bool repeat = timed && !start && stream.repeatable() && opt.backend != Backend::HiSi;
+    if (timed && opt.ordered) throw runtime_error("Ordered playback cannot loop a timed workload");
+    std::atomic_size_t next{firstGroup + opt.jobs};
     std::atomic_bool cancelled{false};
-    auto worker = [&](unsigned channel) {
+    std::mutex mutex;
+    std::condition_variable ready;
+    size_t expected = start;
+    auto cancel = [&] {
+        std::lock_guard lock(mutex);
+        cancelled = true;
+        ready.notify_all();
+    };
+    // A later worker holds its own AVFrame until the previous group has
+    // been delivered. No unbounded reorder buffer or extra pixel copy.
+    const Sink ordered = [&](const Picture &picture) {
+        std::unique_lock lock(mutex);
+        ready.wait(lock, [&] { return cancelled || picture.number <= expected; });
+        if (cancelled) return false;
+        if (picture.number != expected) throw runtime_error("Duplicate decoded picture");
+        if (!sink(picture)) cancelled = true;
+        ++expected;
+        ready.notify_all();
+        return !cancelled;
+    };
+    const Sink &output = opt.ordered && opt.jobs > 1 && sink ? ordered : sink;
+    auto worker = [&](unsigned channel) -> Result {
         std::unique_ptr<Channel> decoder;
         if (opt.backend == Backend::HiSi) {
-            decoder = std::make_unique<HiSi>(s, channel, opt.threads == 2, sink);
+            decoder = std::make_unique<HiSi>(s, channel, opt.threads == 2, output);
         } else {
 #ifdef WITH_FFMPEG
-            decoder = makeFFmpeg(s, opt, sink);
+            auto local = opt;
+            if (opt.backend.gpu()) {
+                // Start playback immediately on the CPU while D3D11 opens.
+                if (hybrid && (!channel || channel > opt.backend.adapters.size()))
+                    local.backend = Backend::FFmpeg;
+                else
+                    local.backend = Backend(Backend::D3D11, opt.backend.adapters[channel - unsigned(hybrid)]);
+            }
+            decoder = makeFFmpeg(s, local, output);
 #else
             throw runtime_error("FFmpeg disabled in this build");
 #endif
         }
-        size_t g = channel;
-        for (;;) {
-            const size_t first = opt.jobs == 1 ? start : groups[g];
-            const size_t end = opt.jobs == 1 || g + 1 == groups.size() ? stream.size() : groups[g + 1];
-            for (size_t i = first; i < end; ++i) {
-                if (cancelled || !decoder->push(stream, i)) {
-                    cancelled = true;
+        for (size_t job = firstGroup + channel; ; job = next.fetch_add(1)) {
+            if (!repeat && job >= groups.size()) break;
+            const size_t g = job % groups.size();
+            const size_t end = g + 1 == groups.size() ? stream.size() : groups[g + 1];
+            for (size_t i = groups[g]; i < end; ++i) {
+                if (cancelled || (timed && Clock::now() >= opt.until) || !decoder->push(stream, i)) {
+                    cancel();
                     return decoder->result;
                 }
             }
-            if (opt.jobs == 1 || (g = next.fetch_add(1)) >= groups.size()) break;
         }
-        if (!decoder->drain(stream)) cancelled = true;
+        if (!cancelled && !decoder->drain(stream)) cancel();
         return decoder->result;
     };
+    auto guarded = [&](unsigned channel) {
+        try { return worker(channel); }
+        catch (...) { cancel(); throw; }
+    };
     std::vector<std::future<Result>> tasks;
-    for (unsigned i = 1; i < opt.jobs; ++i)
-        tasks.push_back(std::async(std::launch::async, worker, i));
-    Result result = worker(0);
+    tasks.reserve(opt.jobs - 1);
+    try {
+        for (unsigned i = 1; i < opt.jobs; ++i)
+            tasks.push_back(std::async(std::launch::async, guarded, i));
+    } catch (...) {
+        cancel();
+        throw;
+    }
+    Result result = guarded(0);
     result.jobs = opt.jobs;
     result.threads = opt.threads;
-    for (auto &task : tasks) result.frames += task.get().frames;
+    for (auto &task : tasks) {
+        const auto part = task.get();
+        result.frames += part.frames;
+        result.gpuFrames += part.gpuFrames;
+    }
     return result;
 }
 } // namespace hevc

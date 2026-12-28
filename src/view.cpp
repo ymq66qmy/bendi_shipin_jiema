@@ -36,9 +36,21 @@ Text cpuName() {
     return name;
 }
 
+Text gpuLabel(const hevc::Backend &backend) {
+    Text name = backend.mode == hevc::Backend::Hybrid ? L"CPU + GPU " : L"GPU ";
+    for (size_t i = 0; i < backend.adapters.size(); ++i) {
+        if (i) name += L" + ";
+        name += std::to_wstring(backend.adapters[i]);
+    }
+    return name;
+}
+
 #ifdef WITH_FFMPEG
 Text decoderLabel(hevc::Backend backend) {
-    if (backend.gpu()) return L"FFmpeg  ·  GPU " + std::to_wstring(backend.adapter);
+    if (backend.adapters.size() > 2) return (backend.mode == hevc::Backend::Hybrid ? L"CPU + " : Text{})
+        + std::to_wstring(backend.adapters.size()) + L" 块 GPU";
+    if (backend.combined()) return gpuLabel(backend);
+    if (backend.gpu()) return L"FFmpeg  ·  " + gpuLabel(backend);
     if (backend == hevc::Backend::FFmpegPlain) return L"FFmpeg  ·  无加速";
     return backend == hevc::Backend::HiSi ? L"海思  ·  CPU" : L"FFmpeg  ·  CPU";
 }
@@ -183,10 +195,16 @@ struct Canvas {
         y += 12;
         label(L"本次解码", {x + 18, y, 110, 26}, 15, paper, StringAlignmentNear, true);
         y += 33;
-        row(f.backend.gpu() ? L"GPU 硬件解码" :
+        row(f.backend.mode == hevc::Backend::Hybrid ? L"混合解码" :
+            f.backend.combined() ? L"多 GPU 解码" : f.backend.gpu() ? L"GPU 硬件解码" :
             f.backend == hevc::Backend::FFmpegPlain ? L"CPU 无加速" : L"CPU 软件解码",
             (f.backend == hevc::Backend::HiSi ? L"HiSi  " : L"FFmpeg  ") + f.version);
         row(L"满速实测", measurement, accent);
+        if (l.hybrid) {
+            row(L"CPU / GPU", f.measuredFps ?
+                std::to_wstring(*f.measuredFps - f.measuredGpuFrames) + L" / " +
+                std::to_wstring(f.measuredGpuFrames) + L" 帧" : L"—");
+        }
 
         y += 4;
         box({x + 14, y, l.side - 28, gap}, border, 5);
@@ -209,7 +227,7 @@ struct Canvas {
         column(x + 162, L"上一秒", lastSecond);
     }
 
-    void decoderPicker(const Layout &l, hevc::Backend selected, int depth, size_t offset, A hot) {
+    void decoderPicker(const Layout &l, const hevc::Backend &selected, const Surface *frame, size_t offset, A hot) {
         const auto b = l.bounds(A::DecoderPanel);
         const int x = b.x;
         box({x - 3, b.y - 2, b.w + 6, b.h + 8}, Color(75, 0, 0, 0), 15);
@@ -234,25 +252,29 @@ struct Canvas {
             label(choice.detail, {x + 217, area.y, 132, area.h}, 12, secondary, StringAlignmentFar);
         }
         box({x + 17, l.gpuTop - 37, b.w - 34, 1}, border);
-        label(L"GPU 硬件解码", {x + 15, l.gpuTop - 34, 130, 32}, 14, paper, StringAlignmentNear, true);
-        const auto &gpus = hevc::gpuAdapters();
+        label(L"GPU 与混合加速", {x + 15, l.gpuTop - 34, 130, 32}, 14, paper, StringAlignmentNear, true);
+        const auto &gpus = hevc::gpuChoices();
         const auto rows = l.gpuRows();
         label(gpus.size() > rows ? L"FFmpeg · D3D11VA  /  滚轮查看更多" : L"FFmpeg  ·  D3D11VA",
               {x + 135, l.gpuTop - 34, 219, 32}, 12, secondary, StringAlignmentFar);
         if (gpus.empty())
             label(L"未检测到可用的 D3D11 视频设备", {x + 16, l.gpuTop, 338, 48}, 14, secondary, StringAlignmentCenter);
         for (size_t i = 0; i < rows; ++i) {
-            const auto &gpu = gpus[offset + i];
-            const bool enabled = gpu.supports(depth);
+            const auto &choice = gpus[offset + i];
+            const auto &gpu = *hevc::gpuAdapter(choice.adapters.front());
+            const bool depthOk = choice.supports(frame ? frame->depth : 0);
+            const bool enabled = depthOk && (!frame || frame->groups >= choice.lanes());
             const auto a = gpuAction(i);
             const auto area = l.bounds(a);
-            const auto ink = option(a, selected.gpu() && selected.adapter == gpu.index, enabled);
-            label(L"GPU " + std::to_wstring(gpu.index) + L"   " + gpu.name,
+            const auto ink = option(a, selected == choice, enabled);
+            label(gpuLabel(choice) + (choice.adapters.size() == 1 ? L"   " + gpu.name : Text{}),
                   {x + 42, area.y + 2, 309, 24}, 14, ink, StringAlignmentNear, true);
-            const Text capability = !gpu.supports() ? L"不支持 HEVC" :
-                !enabled ? L"不支持当前位深" : gpu.main && gpu.main10 ? L"HEVC  8 / 10 位" :
-                gpu.main ? L"HEVC  8 位" : L"HEVC  10 位";
-            label(gpu.vendor + L"   ·   " + capability,
+            const Text capability = !choice.supports() ? L"不支持 HEVC" :
+                !depthOk ? L"不支持当前位深" : !enabled ? L"独立画面组不足" :
+                choice.supports(8) && choice.supports(10) ? L"HEVC  8 / 10 位" :
+                choice.supports(8) ? L"HEVC  8 位" : L"HEVC  10 位";
+            const Text method = choice.combined() ? L"分组并行" : gpu.vendor;
+            label(method + L"   ·   " + capability,
                   {x + 42, area.y + 25, 309, 22}, 12, enabled ? secondary : Color(255, 161, 126));
         }
     }
@@ -476,7 +498,7 @@ void Player::paint(HDC output) {
     if (fpsMenu || decoderMenu) {
         Canvas c(dc, dpi);
         const auto current = pressed != A::None ? pressed : hover;
-        if (decoderMenu) c.decoderPicker(l, backend, frame ? frame->depth : 0, gpuOffset, current);
+        if (decoderMenu) c.decoderPicker(l, backend, frame.get(), gpuOffset, current);
         else c.fpsPicker(l, frameRate, sourceFps(), current);
     }
     BitBlt(output, 0, 0, width, height, dc, 0, 0, SRCCOPY);

@@ -61,7 +61,12 @@ void Player::schedule() const {
 Layout Player::layout() const {
     RECT r{};
     GetClientRect(hwnd, &r);
-    return {int(std::round(r.right / dpi)), int(std::round(r.bottom / dpi))};
+    return {int(std::round(r.right / dpi)), int(std::round(r.bottom / dpi)),
+            frame && frame->backend.mode == hevc::Backend::Hybrid};
+}
+
+bool Player::available(const hevc::Backend &choice) const {
+    return choice.supports(frame ? frame->depth : 0) && (!frame || frame->groups >= choice.lanes());
 }
 
 A Player::hit(int x, int y) const {
@@ -73,8 +78,7 @@ A Player::hit(int x, int y) const {
             if (l.bounds(choice.action).contains(x, y)) return choice.action;
         for (size_t i = 0; i < l.gpuRows(); ++i) {
             if (!l.bounds(gpuAction(i)).contains(x, y)) continue;
-            const auto &gpu = hevc::gpuAdapters()[gpuOffset + i];
-            if (gpu.supports(frame ? frame->depth : 0)) return gpuAction(i);
+            if (available(hevc::gpuChoices()[gpuOffset + i])) return gpuAction(i);
         }
         return A::DecoderPanel;
     }
@@ -166,9 +170,10 @@ void Player::switchDecoder(hevc::Backend selected) {
 void Player::cycleDecoder() {
     for (size_t i = 1; i < std::size(cpuChoices); ++i)
         if (backend == cpuChoices[i - 1].backend) return switchDecoder(cpuChoices[i].backend);
-    for (const auto &gpu : hevc::gpuAdapters()) {
-        if (gpu.index > backend.adapter && gpu.supports(frame ? frame->depth : 0))
-            return switchDecoder({hevc::Backend::D3D11, gpu.index});
+    bool nextChoice = !backend.gpu();
+    for (const auto &choice : hevc::gpuChoices()) {
+        if (nextChoice && available(choice)) return switchDecoder(choice);
+        if (backend == choice) nextChoice = true;
     }
     switchDecoder(hevc::Backend::HiSi);
 }
@@ -251,7 +256,7 @@ void Player::tick() {
                 if (retryOnCpu) {
                     backend = hevc::Backend::FFmpeg;
                     requestFrame();
-                    showNotice(L"GPU 硬解不可用，本次已切换至 FFmpeg CPU");
+                    showNotice(L"所选解码方式不可用，已切换至 FFmpeg CPU");
                     return;
                 }
                 failure = L"无法解码此文件";
@@ -304,19 +309,18 @@ void Player::invoke(A a) {
         decoderMenu = !decoderMenu;
         gpuOffset = 0;
         if (decoderMenu && backend.gpu()) {
-            const auto &gpus = hevc::gpuAdapters();
+            const auto &gpus = hevc::gpuChoices();
             const auto rows = layout().gpuRows();
             for (size_t i = rows; i < gpus.size(); ++i)
-                if (gpus[i].index == backend.adapter) gpuOffset = i + 1 - rows;
+                if (gpus[i] == backend) gpuOffset = i + 1 - rows;
         }
         update();
         return;
     }
     if (a >= A::FirstGpu) {
         const auto i = gpuOffset + gpuRow(a);
-        const auto &gpus = hevc::gpuAdapters();
-        if (i < gpus.size() && gpus[i].supports(frame ? frame->depth : 0))
-            switchDecoder({hevc::Backend::D3D11, gpus[i].index});
+        const auto &gpus = hevc::gpuChoices();
+        if (i < gpus.size() && available(gpus[i])) switchDecoder(gpus[i]);
         return;
     }
     if (a >= A::Fps && a <= A::LastPreset) return selectFps(a);
@@ -449,7 +453,7 @@ LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
             break;
         case WM_MOUSEWHEEL:
             if (decoderMenu) {
-                const auto end = hevc::gpuAdapters().size() - layout().gpuRows();
+                const auto end = hevc::gpuChoices().size() - layout().gpuRows();
                 if (GET_WHEEL_DELTA_WPARAM(key) < 0) gpuOffset = std::min(end, gpuOffset + 1);
                 else if (gpuOffset) --gpuOffset;
                 pressed = A::None;

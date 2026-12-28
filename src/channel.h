@@ -10,6 +10,7 @@ namespace hevc {
 class Channel {
     std::deque<size_t> pending_;
     const Sink &sink_;
+    const int adapter_;
     virtual bool submit(const Stream &stream, size_t index) = 0;
 
 protected:
@@ -24,12 +25,14 @@ protected:
             result.fps = sequence.fps;
         }
         ++result.frames;
-        return !sink_ || sink_({frame, number, sequence.fps});
+        if (adapter_ >= 0) ++result.gpuFrames;
+        return !sink_ || sink_({frame, number, sequence.fps, adapter_});
     }
 
 public:
     Result result{};
-    Channel(const Sequence &s, const Sink &sink) : sink_(sink), sequence(s) {}
+    Channel(const Sequence &s, const Sink &sink, int adapter = -1)
+        : sink_(sink), adapter_(adapter), sequence(s) {}
     Channel(const Channel &) = delete;
     virtual ~Channel() = default;
 

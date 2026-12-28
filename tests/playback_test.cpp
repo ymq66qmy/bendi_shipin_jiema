@@ -115,6 +115,26 @@ int wmain(int argc, wchar_t **argv) try {
         require(frame->backend == hardware && !frame->measuredFps, "Incorrect GPU selection");
         require(!std::memcmp(frame->pixels.get(), reference.data(), bytes), "GPU seek pixels differ from CPU");
         read(45);
+        const hevc::Backend hybrid{hevc::Backend::Hybrid, gpu.index};
+        playback.request(test, 44, false, hybrid);
+        read(44);
+        require(frame->backend == hybrid && !std::memcmp(frame->pixels.get(), reference.data(), bytes),
+                "Hybrid seek pixels differ from CPU");
+        for (size_t i = 45; i < 106; ++i) read(i);
+        playback.request(test, 1646, false, hybrid);
+        read(1646);
+        read(1647);
+        require(frame->backend == hybrid, "Seek in last group lost hybrid selection");
+        playback.request(test, 44, false, hybrid, true);
+        read(44);
+        require(frame->measuredFps && frame->measuredGpuFrames > 0 &&
+                frame->measuredGpuFrames < *frame->measuredFps, "Missing CPU or GPU measurement");
+        require(!std::memcmp(frame->pixels.get(), reference.data(), bytes), "Measurement changed requested frame");
+        playback.request(bunny, 0, false, hybrid);
+        bool fallback = false;
+        for (int i = 0; i < 500 && playback.error(&fallback).empty(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        require(fallback, "Single-group stream should fall back to CPU");
     }
     playback.request(test, 44, false, hevc::Backend::HiSi);
     read(44);

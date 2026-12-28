@@ -93,7 +93,7 @@ int wmain(int argc, wchar_t **argv) try {
     bool check = false;
     bool versionOnly = false;
     unsigned repeat = 1;
-    int adapter = -1;
+    std::vector<int> adapters;
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
         if (arg == L"-i" && i + 1 < argc) path = argv[++i];
@@ -105,7 +105,8 @@ int wmain(int argc, wchar_t **argv) try {
             else if (name == L"ffmpeg") opt.backend = hevc::Backend::FFmpeg;
             else if (name == L"ffmpeg-plain") opt.backend = hevc::Backend::FFmpegPlain;
             else if (name == L"gpu") opt.backend = hevc::Backend::D3D11;
-            else throw std::runtime_error("Expected --decoder hisi, ffmpeg, ffmpeg-plain or gpu");
+            else if (name == L"hybrid") opt.backend = hevc::Backend::Hybrid;
+            else throw std::runtime_error("Expected --decoder hisi, ffmpeg, ffmpeg-plain, gpu or hybrid");
         }
         else if (arg == L"--list-gpus") {
             for (const auto &gpu : hevc::gpuAdapters())
@@ -117,7 +118,7 @@ int wmain(int argc, wchar_t **argv) try {
         }
         else if (arg == L"--adapter" && i + 1 < argc) {
             const std::wstring value(argv[++i]);
-            adapter = value == L"0" ? 0 : int(number(value, 65535));
+            adapters.push_back(value == L"0" ? 0 : int(number(value, 65535)));
         }
         else if (arg == L"--version") versionOnly = true;
         else if (arg == L"--repeat" && i + 1 < argc) repeat = number(argv[++i], 1000);
@@ -125,31 +126,32 @@ int wmain(int argc, wchar_t **argv) try {
         else throw std::runtime_error("Invalid arguments. Run decoder.exe for usage.");
     }
     if (path.empty() && !versionOnly) {
-        std::puts("decoder.exe -i input.h265 [--decoder hisi|ffmpeg|ffmpeg-plain|gpu] [--adapter INDEX] [--jobs N] [--threads N] [--repeat N] [--verify] [--version] [--list-gpus]");
+        std::puts("decoder.exe -i input.h265 [--decoder hisi|ffmpeg|ffmpeg-plain|gpu|hybrid] [--adapter INDEX]... [--jobs N] [--threads N] [--repeat N] [--verify] [--version] [--list-gpus]");
         return 2;
     }
     if (opt.backend == hevc::Backend::HiSi && opt.threads > 2)
         throw std::runtime_error("HiSi supports --threads 1 or 2");
     if (opt.jobs * opt.threads > 64) throw std::runtime_error("Too many threads");
-    if (!opt.backend.gpu() && adapter >= 0) throw std::runtime_error("--adapter requires --decoder gpu");
+    if (!opt.backend.gpu() && !adapters.empty()) throw std::runtime_error("--adapter requires --decoder gpu or hybrid");
     std::optional<hevc::Stream> input;
     const auto start = Clock::now();
     if (!versionOnly) input.emplace(path);
     const double read = elapsed(start);
     if (opt.backend.gpu()) {
-        if (adapter < 0) {
+        if (adapters.empty()) {
             for (const auto &gpu : hevc::gpuAdapters())
-                if (gpu.supports(input ? input->sequence().depth : 0)) { adapter = gpu.index; break; }
-            if (adapter < 0) {
+                if (gpu.supports(input ? input->sequence().depth : 0)) { adapters.push_back(gpu.index); break; }
+            if (adapters.empty()) {
                 std::fputs("No compatible HEVC GPU available\n", stderr);
                 return 77;
             }
         }
-        opt.backend.adapter = adapter;
+        std::sort(adapters.begin(), adapters.end());
+        opt.backend.adapters = adapters;
     }
     const auto version = hevc::backendVersion(opt.backend);
     std::printf("%s %s\n", hevc::backendName(opt.backend), version.c_str());
-    if (opt.backend.gpu())
+    for (int adapter : adapters)
         std::printf("GPU %d: %s\n", adapter, std::filesystem::path(hevc::gpuAdapter(adapter)->name).u8string().c_str());
     if (versionOnly) return 0;
     const auto &stream = *input;
@@ -159,6 +161,9 @@ int wmain(int argc, wchar_t **argv) try {
         const auto t = Clock::now();
         result = hevc::decode(stream, opt);
         times.push_back(elapsed(t));
+        if (opt.backend.combined())
+            std::printf("run=%u cpu_frames=%zu gpu_frames=%zu ms=%.3f\n", i + 1,
+                        result.frames - result.gpuFrames, result.gpuFrames, times.back());
     }
     std::sort(times.begin(), times.end());
     const double ms = (times[repeat / 2] + times[(repeat - 1) / 2]) * 0.5;

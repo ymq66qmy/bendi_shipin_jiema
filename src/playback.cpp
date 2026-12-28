@@ -97,18 +97,19 @@ void render(const hevc::Frame &in, Surface &out) {
 // Use the CLI's automatic parallelism on the indexed stream. Count completed
 // pictures only, including those from additional passes on short clips.
 size_t measureSecond(const hevc::Stream &stream, hevc::Backend backend,
-                     const std::atomic_ullong &generation, unsigned long long active) {
-    std::atomic_size_t frames{0};
+                     const std::atomic_ullong &generation, unsigned long long active, size_t &gpuFrames) {
+    std::atomic_size_t cpu{0}, gpu{0};
     const auto end = Clock::now() + std::chrono::seconds(1);
-    auto count = [&](const hevc::Picture &) {
+    auto count = [&](const hevc::Picture &picture) {
         if (generation.load(std::memory_order_relaxed) != active || Clock::now() >= end)
             return false;
-        frames.fetch_add(1, std::memory_order_relaxed);
+        (picture.adapter < 0 ? cpu : gpu).fetch_add(1, std::memory_order_relaxed);
         return true;
     };
     while (generation == active && Clock::now() < end)
-        hevc::decode(stream, {0, 0, backend}, count);
-    return frames.load();
+        hevc::decode(stream, {0, 0, backend, false, end}, count);
+    gpuFrames = gpu.load();
+    return cpu.load() + gpuFrames;
 }
 } // namespace
 
@@ -174,6 +175,7 @@ void Playback::run() {
     std::unique_ptr<hevc::Stream> stream;
     std::filesystem::path loaded;
     std::optional<size_t> measuredFps;
+    size_t gpuFrames = 0;
     hevc::Backend lastBackend = hevc::Backend::HiSi;
     for (;;) {
         std::unique_lock lock(mutex_);
@@ -197,7 +199,7 @@ void Playback::run() {
             }
             if (measure) {
                 try {
-                    measuredFps = measureSecond(*stream, backend, generation_, active);
+                    measuredFps = measureSecond(*stream, backend, generation_, active, gpuFrames);
                 } catch (const std::exception &) {
                     // A parallel benchmark failure need not prevent ordered playback.
                     measuredFps.reset();
@@ -238,10 +240,12 @@ void Playback::run() {
                     frame->backend = backend;
                     frame->version = label;
                     frame->total = stream->size();
+                    frame->groups = stream->groups(hevc::Backend::FFmpeg).size();
                     frame->bytes = stream->bytes();
                     frame->fps = picture.fps;
                     frame->cumulative = cumulative;
                     frame->measuredFps = measuredFps;
+                    frame->measuredGpuFrames = measuredFps ? gpuFrames : 0;
                     guard.lock();
                     if (cancelled()) return false;
                     pending_.push_back(std::move(frame));
@@ -252,7 +256,8 @@ void Playback::run() {
             };
             // Feed one ordered stream and retain at most three converted frames.
             const unsigned threads = backend == hevc::Backend::HiSi ? 2 : backend == hevc::Backend::FFmpeg ? 3 : 1;
-            hevc::decode(*stream, {1, threads, backend}, consume, stream->restart(target, backend));
+            hevc::decode(*stream, {1, threads, backend, backend.combined()}, consume,
+                         stream->restart(target, backend));
         } catch (const std::exception &e) {
             std::lock_guard guard(mutex_);
             if (active == generation_ && !quit_) {

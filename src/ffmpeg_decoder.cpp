@@ -220,7 +220,8 @@ class FFmpeg final : public Channel {
 
 public:
     FFmpeg(const Sequence &s, const Options &options, const Sink &sink)
-        : Channel(s, sink), dispatch(options.backend) {
+        : Channel(s, sink, options.backend.gpu() ? options.backend.adapters.front() : -1),
+          dispatch(options.backend) {
         const AVCodec *codec = av.avcodec_find_decoder(AV_CODEC_ID_HEVC);
         if (!codec) throw std::runtime_error("FFmpeg HEVC decoder unavailable");
         context.reset(av.avcodec_alloc_context3(codec));
@@ -233,7 +234,7 @@ public:
             }
             download.reset(av.av_frame_alloc());
             if (!download) throw std::bad_alloc();
-            attachGpu(context.get(), codec, *gpuAdapter(options.backend.adapter));
+            attachGpu(context.get(), codec, *gpuAdapter(options.backend.adapters.front()));
         }
         context->thread_count = int(options.threads);
         context->thread_type = options.backend == Backend::FFmpegPlain ? 0 : FF_THREAD_FRAME;

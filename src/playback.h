@@ -44,6 +44,8 @@ struct Surface {
     double fps{};
     DecodeSample cumulative;
     std::optional<size_t> measuredFps;
+    size_t measuredGpuFrames = 0;
+    size_t groups = 0;
     hevc::Backend backend = hevc::Backend::HiSi;
     std::wstring version;
     std::wstring format;
