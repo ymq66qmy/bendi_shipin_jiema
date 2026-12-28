@@ -6,11 +6,14 @@
 #include <memory>
 #include <vector>
 
-extern "C" {
-#include <libavutil/frame.h>
-}
-
 namespace hevc {
+
+struct Sequence {
+    unsigned width = 0, height = 0, depth = 0, references = 0;
+    unsigned matrix = 2; // unspecified
+    bool fullRange = false;
+    double fps = 0;
+};
 
 // Each entry contains one complete access unit, including any prefix headers.
 class Stream {
@@ -20,10 +23,12 @@ public:
     size_t bytes() const { return bytes_; }
     size_t restart(size_t frame) const;
     const std::vector<size_t> &groups() const { return groups_; }
+    const Sequence &sequence() const { return sequence_; }
     const uint8_t *data(size_t i) const { return data_.get() + offsets_[i]; }
     size_t length(size_t i) const { return offsets_[i + 1] - offsets_[i]; }
 
 private:
+    Sequence sequence_;
     size_t bytes_;
     std::unique_ptr<uint8_t[]> data_;
     std::vector<size_t> offsets_;
@@ -32,12 +37,18 @@ private:
 
 struct Options {
     unsigned jobs = 0;    // independent GOPs, 0 = auto
-    unsigned threads = 0; // FFmpeg frame threads per job, 0 = auto
-    bool qsv = false;
+    unsigned threads = 0; // HiSi mode: 0 = auto, 1 = single, 2 = multi
+};
+
+struct Frame {
+    const uint8_t *planes[3];
+    unsigned stride[3]; // samples, including padding
+    unsigned width, height, depth, matrix;
+    bool fullRange;
 };
 
 struct Picture {
-    const AVFrame &frame;
+    const Frame &frame;
     size_t number;       // zero-based display order
     double fps;          // zero when the bitstream has no timing information
 };

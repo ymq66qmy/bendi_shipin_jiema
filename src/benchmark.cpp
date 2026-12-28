@@ -7,10 +7,9 @@
 #include <string>
 #include <windows.h>
 
-extern "C" {
-#include <libavutil/crc.h>
-#include <libavutil/pixdesc.h>
-}
+#include <array>
+#include <cstring>
+#include <nmmintrin.h>
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -19,35 +18,48 @@ double elapsed(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
-// Hash all visible samples in component order, ignoring row padding. This
-// also compares planar CPU frames with interleaved NV12/P010 from QSV.
-uint32_t checksum(const AVFrame &f) {
-    auto *desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(f.format));
-    if (!desc || desc->flags & AV_PIX_FMT_FLAG_HWACCEL)
-        throw std::runtime_error("Verification requires CPU-readable frames");
-    const auto *table = av_crc_get_table(AV_CRC_32_IEEE_LE);
-    uint32_t crc = 0;
-    std::vector<uint16_t> row(f.width);
-    for (int i = 0; i < desc->nb_components; ++i) {
-        const auto &c = desc->comp[i];
-        const int w = i ? AV_CEIL_RSHIFT(f.width, desc->log2_chroma_w) : f.width;
-        const int h = i ? AV_CEIL_RSHIFT(f.height, desc->log2_chroma_h) : f.height;
-        for (int y = 0; y < h; ++y) {
-            const auto *p = f.data[c.plane] + y * f.linesize[c.plane] + c.offset;
-            if (c.step == 1) {
-                crc = av_crc(table, crc, p, w);
-            } else if (c.depth == 8) {
-                auto *bytes = reinterpret_cast<uint8_t *>(row.data());
-                for (int x = 0; x < w; ++x) bytes[x] = p[x * c.step];
-                crc = av_crc(table, crc, bytes, w);
-            } else {
-                const uint8_t *planes[] = {f.data[0], f.data[1], f.data[2], f.data[3]};
-                av_read_image_line(row.data(), planes, f.linesize, desc, 0, y, i, w, 0);
-                crc = av_crc(table, crc, reinterpret_cast<const uint8_t *>(row.data()), w * 2);
-            }
-        }
+// CRC32C covers the visible Y, U and V samples. Ignore SDK stride padding.
+#ifdef __GNUC__
+__attribute__((target("sse4.2")))
+#endif
+uint32_t crcHardware(uint32_t crc, const uint8_t *p, size_t bytes) {
+    while (bytes >= 8) {
+        uint64_t v;
+        std::memcpy(&v, p, 8);
+        crc = static_cast<uint32_t>(_mm_crc32_u64(crc, v));
+        p += 8;
+        bytes -= 8;
     }
+    while (bytes--) crc = _mm_crc32_u8(crc, *p++);
     return crc;
+}
+
+uint32_t crcSoftware(uint32_t crc, const uint8_t *p, size_t bytes) {
+    static const auto table = [] {
+        std::array<uint32_t, 256> entries{};
+        for (unsigned i = 0; i < entries.size(); ++i) {
+            uint32_t c = i;
+            for (int j = 0; j < 8; ++j) c = (c >> 1) ^ (c & 1 ? 0x82f63b78u : 0);
+            entries[i] = c;
+        }
+        return entries;
+    }();
+    while (bytes--) crc = table[(crc ^ *p++) & 255] ^ (crc >> 8);
+    return crc;
+}
+
+uint32_t checksum(const hevc::Frame &f) {
+    static const auto update = IsProcessorFeaturePresent(PF_SSE4_2_INSTRUCTIONS_AVAILABLE)
+                                   ? crcHardware : crcSoftware;
+    uint32_t crc = UINT32_MAX;
+    const unsigned bytes = f.depth > 8 ? 2 : 1;
+    for (int i = 0; i < 3; ++i) {
+        const auto w = i ? (f.width + 1) / 2 : f.width;
+        const auto h = i ? (f.height + 1) / 2 : f.height;
+        for (unsigned y = 0; y < h; ++y)
+            crc = update(crc, f.planes[i] + size_t(y) * f.stride[i] * bytes, w * bytes);
+    }
+    return ~crc;
 }
 
 void verify(const hevc::Stream &stream, hevc::Options opt) {
@@ -79,19 +91,16 @@ int wmain(int argc, wchar_t **argv) try {
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
         if (arg == L"-i" && i + 1 < argc) path = argv[++i];
-        else if (arg == L"--jobs" && i + 1 < argc) opt.jobs = number(argv[++i], 64);
-        else if (arg == L"--threads" && i + 1 < argc) opt.threads = number(argv[++i], 32);
+        else if (arg == L"--jobs" && i + 1 < argc) opt.jobs = number(argv[++i], 20);
+        else if (arg == L"--threads" && i + 1 < argc) opt.threads = number(argv[++i], 2);
         else if (arg == L"--repeat" && i + 1 < argc) repeat = number(argv[++i], 1000);
-        else if (arg == L"--qsv") opt.qsv = true;
         else if (arg == L"--verify") check = true;
         else throw std::runtime_error("Invalid arguments. Run decoder.exe for usage.");
     }
     if (path.empty()) {
-        std::puts("decoder.exe -i input.h265 [--jobs N] [--threads N] [--qsv] [--repeat N] [--verify]");
+        std::puts("decoder.exe -i input.h265 [--jobs N] [--threads 1|2] [--repeat N] [--verify]");
         return 2;
     }
-    if (opt.jobs && opt.threads && opt.jobs * opt.threads > 64)
-        throw std::runtime_error("Too many threads");
     SetConsoleOutputCP(CP_UTF8);
     const auto start = Clock::now();
     const hevc::Stream stream(path);
@@ -106,9 +115,9 @@ int wmain(int argc, wchar_t **argv) try {
     std::sort(times.begin(), times.end());
     const double ms = (times[repeat / 2] + times[(repeat - 1) / 2]) * 0.5;
     if (check) verify(stream, opt);
-    std::printf("%s %s jobs=%u threads=%u groups=%zu runs=%u\n",
-                path.filename().u8string().c_str(), opt.qsv ? "QSV" : "CPU",
-                result.jobs, result.threads, stream.groups().size(), repeat);
+    std::printf("%s HiSi jobs=%u sdk_mode=%s groups=%zu runs=%u\n",
+                path.filename().u8string().c_str(),
+                result.jobs, result.threads == 2 ? "multi" : "single", stream.groups().size(), repeat);
     std::printf("%dx%d frames=%zu decode_ms=%.3f fps=%.2f read_index_ms=%.3f total_ms=%.3f",
                 result.width, result.height, result.frames, ms, 1000 * result.frames / ms,
                 read, read + ms);

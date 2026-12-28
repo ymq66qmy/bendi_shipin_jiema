@@ -1,6 +1,6 @@
 # H.265 解码器与播放器
 
-Windows x64，输入为 Annex B 格式的 H.265 / HEVC 裸码流。源文件会整体读入内存。MP4、MKV 等容器需先提取视频流。
+仅使用仓库自带的海思 HiSi H.265 解码库（Windows x64，8/10 位 YUV 4:2:0），播放器和命令行工具共用同一套解码代码。输入为 Annex B 格式的 H.265 / HEVC 裸码流。源文件会整体读入内存。MP4、MKV 等容器需先提取视频流。
 
 [本机测速与历史版本比较](BENCHMARK.md)
 
@@ -33,7 +33,7 @@ ctest --test-dir build-release --output-on-failure
 .\build-release\decoder.exe -i .\test.h265 --repeat 5
 ```
 
-首次配置会下载固定版本的 FFmpeg 8.1 Windows x64 LGPL 共享库并核对 SHA-256。离线构建可用 `cmake --preset mingw-release -DFFMPEG_ROOT=D:/ffmpeg` 指向含有 bin、lib、include 的解压目录。运行时请保留 exe 旁的 DLL。旧版海思和 OpenCV 源文件仍保留在仓库，当前构建入口在 `src/`。
+构建直接链接 `Windows/10bit_version/Library/x64/dll/SS_H265dec_Win64D.lib`，自动复制同目录下的 DLL，无需下载其他解码库。运行时请保留 exe 旁的 DLL。入口在 `src/decoder.cpp`，通过 `SS_H265D_Create`、`SS_H265D_DecodeFrame`、`SS_H265D_Delete` 管理解码。原先的 `main.c` 和 `convert_rgb.*` 保留供历史版本对照。
 
 ## 测速
 
@@ -42,10 +42,9 @@ ctest --test-dir build-release --output-on-failure
 | `-i 路径` | 打开裸码流，支持中文路径 |
 | `--repeat 5` | 文件读入一次，解码五次，报告中位数 |
 | `--jobs N` | 同时解码 N 个独立图像组，上限为可独立解码的分组数 |
-| `--threads N` | 每个解码器的帧线程数。单独指定时只用一个解码器 |
-| `--qsv` | 显式测试 Intel Quick Sync，需可用的核显和驱动 |
-| `--verify` | 额外与连续单线程解码逐帧比对 Y、U、V 有效像素 CRC，校验耗时独立于测速 |
+| `--threads 1` 或 `--threads 2` | 分别选择海思 SDK 的单线程或多线程模式。单独指定时只启用一个解码通道 |
+| `--verify` | 额外与连续单线程解码逐帧比对 Y、U、V 有效像素 CRC32C，校验耗时独立于测速 |
 
-`frames` 只统计解码器实际输出的图像。程序在末尾排空重排缓冲区，遇到解码错误、缺帧或校验不符时返回非零。帧号按显示顺序计算。仅包含完整 VPS、SPS、PPS 和 IDR 的位置可以独立启动解码器，其他位置沿用前面的参考帧。
+`frames` 只统计解码器实际输出的图像。程序在末尾排空重排缓冲区，遇到解码错误、缺帧或校验不符时返回非零。帧号按显示顺序计算。只有同时包含 VPS、SPS、PPS 和 IDR 的位置才作为独立分组起点。全 IDR 码流上观察到海思 SDK 重建通道会改变部分输出像素，因此这类文件保持单通道连续解码。拖动时也从头解码至指定帧，较长的文件可能需要等待。
 
 `decode_ms` 包括解码器创建、提交、排空和回收。它不包含文件读取和建索引（`read_index_ms`），也不含转色、显示和等待。两部分相加为 `total_ms`。吞吐率 `fps` 按实际帧数除以解码秒数计算，`source_fps` 是码流声明的播放帧率，缺失时显示 unknown。

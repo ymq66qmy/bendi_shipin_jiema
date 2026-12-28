@@ -53,6 +53,12 @@ int wmain(int argc, wchar_t **argv) try {
     playback.request(root / "record.h265", 0);
     read(0);
     require(frame->total == 199 && frame->width == 1920 && frame->fps == 25, "Recovery failed");
+    for (size_t i = 1; i <= 6; ++i) read(i);
+    const size_t recordBytes = size_t(frame->width) * frame->height * 4;
+    reference.assign(frame->pixels.get(), frame->pixels.get() + recordBytes);
+    playback.request(root / "record.h265", 6);
+    read(6);
+    require(!std::memcmp(frame->pixels.get(), reference.data(), recordBytes), "All-intra seek mismatch");
     return 0;
 } catch (const std::exception &e) {
     std::fprintf(stderr, "%s\n", e.what());

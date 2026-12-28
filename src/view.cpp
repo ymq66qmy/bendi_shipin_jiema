@@ -157,7 +157,7 @@ struct Canvas {
         y += 12;
         label(L"本次解码", {x + 18, y, 110, 26}, 15, paper, StringAlignmentNear, true);
         y += 33;
-        row(L"解码器", L"FFmpeg  /  CPU");
+        row(L"解码器", L"HiSilicon  H.265");
         row(L"已解码", std::to_wstring(f.decoded));
         row(L"解码用时", decimal(f.decodeMs, 1) + L" ms");
         row(L"解码速度", decimal(1000.0 * f.decoded / std::max(0.001, f.decodeMs), 1) + L" fps", accent);

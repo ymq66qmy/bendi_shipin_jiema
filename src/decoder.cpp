@@ -3,16 +3,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <cstdlib>
+#include <deque>
+#include <cstdio>
+#include "sequence.h"
 #include <fstream>
 #include <future>
 #include <memory>
 #include <stdexcept>
 #include <thread>
 
-extern "C" {
-#include <libavcodec/avcodec.h>
-#include <libavutil/opt.h>
-}
+#include "ss_h265dec_api.h"
 
 namespace hevc {
 using std::runtime_error;
@@ -30,7 +31,9 @@ Stream::Stream(const std::filesystem::path &path) {
     // Annex B: 00 00 [00] 01, two-byte NAL header, first_slice_segment_in_pic_flag.
     // Prefix SEI and repeated parameter sets belong to the following picture.
     const auto *base = data_.get();
-    size_t begin = 0;
+    size_t begin = 0, parameter = 0;
+    unsigned kind = 0;
+    double vpsFps = 0;
     bool haveSlice = false;
     unsigned headers = 0;
     for (size_t i = 2; i + 3 < bytes(); ++i) {
@@ -40,6 +43,21 @@ Stream::Stream(const std::filesystem::path &path) {
         if (p[-1] || p[-2] || (p[1] & 128) || !(p[2] & 7)) continue;
         const size_t pos = i - (i >= 3 && !p[-3] ? 3 : 2);
         const unsigned type = p[1] >> 1;
+        if (parameter) {
+            if (pos <= parameter) throw runtime_error("Empty HEVC parameter set");
+            if (kind == 32) {
+                vpsFps = vpsRate(base + parameter, pos - parameter);
+            } else {
+                const auto s = parseSps(base + parameter, pos - parameter);
+                if (!sequence_.width) sequence_ = s;
+                sequence_.width = std::max(sequence_.width, s.width);
+                sequence_.height = std::max(sequence_.height, s.height);
+                sequence_.depth = std::max(sequence_.depth, s.depth);
+                sequence_.references = std::max(sequence_.references, s.references);
+            }
+        }
+        kind = type;
+        parameter = type == 32 || type == 33 ? i + 3 : 0;
         const bool first = type < 32 && (p[3] & 128);
         const bool prefix = (type >= 32 && type <= 35) || type == 39;
         if (haveSlice && (first || prefix)) {
@@ -57,7 +75,14 @@ Stream::Stream(const std::filesystem::path &path) {
         haveSlice = true;
     }
     if (offsets_.empty()) throw runtime_error("No HEVC picture start (check VPS/SPS/PPS and input format)");
+    if (!sequence_.width) throw runtime_error("Missing HEVC SPS");
+    if (!sequence_.fps) sequence_.fps = vpsFps;
     offsets_.push_back(bytes());
+
+    // On all-intra input (record.h265) this SDK produces different pixels
+    // after a channel restart even with identical VPS/SPS/PPS. Keep one
+    // continuous history for both batch decoding and frame-accurate seeks.
+    if (groups_.size() == size()) groups_.resize(1);
 }
 
 size_t Stream::restart(size_t frame) const {
@@ -65,75 +90,99 @@ size_t Stream::restart(size_t frame) const {
 }
 
 namespace {
-void check(int code) {
-    if (code >= 0) return;
-    char message[AV_ERROR_MAX_STRING_SIZE]{};
-    av_strerror(code, message, sizeof(message));
-    throw runtime_error(message);
+void *allocate(UINT32, UINT32 bytes) { return std::malloc(bytes); }
+void release(UINT32, void *p) { std::free(p); }
+void logMessage(UINT32, IVIDEO_ALG_LOG_LEVEL, INT8 *, ...) {}
+
+[[noreturn]] void fail(const char *where, INT32 code) {
+    char msg[96];
+    std::snprintf(msg, sizeof msg, "HiSi %s failed (0x%08x)", where, unsigned(code));
+    throw runtime_error(msg);
 }
 
-template<class T, void (*Free)(T **)>
-struct Deleter {
-    void operator()(T *p) const { Free(&p); }
-};
-
 class Decoder {
-    std::unique_ptr<AVCodecContext, Deleter<AVCodecContext, avcodec_free_context>> ctx;
-    std::unique_ptr<AVPacket, Deleter<AVPacket, av_packet_free>> packet{av_packet_alloc()};
-    std::unique_ptr<AVFrame, Deleter<AVFrame, av_frame_free>> frame{av_frame_alloc()};
+    IH265DEC_HANDLE handle = nullptr;
+    const Sequence &s;
+    std::deque<size_t> pending;
+    IH265DEC_OUTARGS out{};
 
 public:
-    explicit Decoder(Options opt) {
-        const auto *codec = avcodec_find_decoder_by_name(opt.qsv ? "hevc_qsv" : "hevc");
-        if (!codec) throw runtime_error("Requested HEVC decoder unavailable");
-        ctx.reset(avcodec_alloc_context3(codec));
-        if (!ctx || !packet || !frame) throw std::bad_alloc();
-        ctx->thread_count = opt.threads;
-        ctx->pkt_timebase = {1, 90000};
-        ctx->thread_type = FF_THREAD_FRAME;
-        ctx->err_recognition = AV_EF_EXPLODE;
-        if (opt.qsv) check(av_opt_set_int(ctx->priv_data, "async_depth", 8, 0));
-        check(avcodec_open2(ctx.get(), codec, nullptr));
+    Decoder(const Sequence &sequence, unsigned channel, bool multi) : s(sequence) {
+        IH265D_INIT_PARAM init{};
+        init.uiChannelID = channel;
+        init.iMaxWidth = s.width;
+        init.iMaxHeight = s.height;
+        init.iMaxRefNum = s.references;
+        init.uiBitDepth = s.depth;
+        init.iMaxVPSNum = 16;
+        init.iMaxSPSNum = 16;
+        init.iMaxPPSNum = 64;
+        init.eThreadType = multi ? IH265D_MULTI_THREAD : IH265D_SINGLE_THREAD;
+        init.eOutputOrder = IH265D_DISPLAY_ORDER;
+        init.MallocFxn = allocate;
+        init.FreeFxn = release;
+        init.LogFxn = logMessage;
+        const auto rc = SS_H265D_Create(&handle, &init);
+        if (rc != IH265D_OK) fail("SS_H265D_Create", rc);
     }
 
-    bool run(const Stream &stream, size_t begin, size_t end, const Sink &sink, Result &total) {
-        size_t number = begin;
-        for (size_t i = begin; i <= end; ++i) {
-            if (i != end) {
-                const size_t n = stream.length(i);
-                if (n > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) throw runtime_error("Oversize access unit");
-                // av_new_packet supplies zero padding and keeps in-flight packets alive.
-                check(av_new_packet(packet.get(), static_cast<int>(n)));
-                std::memcpy(packet->data, stream.data(i), n);
-                check(avcodec_send_packet(ctx.get(), packet.get()));
-                av_packet_unref(packet.get());
-            } else {
-                check(avcodec_send_packet(ctx.get(), nullptr)); // drain delayed and reordered frames
+    Decoder(const Decoder &) = delete;
+    ~Decoder() { SS_H265D_Delete(handle); }
+
+    // The SDK may return a prior picture while consuming a new access unit.
+    // Map output to display positions, including reordered pictures on drain.
+    bool submit(const Stream &stream, size_t index, const Sink &sink, Result &result) {
+        const bool drain = index == stream.size();
+        IH265DEC_INARGS in{};
+        in.eDecodeMode = drain ? IH265D_DECODE_END : IH265D_DECODE;
+        in.pStream = const_cast<UINT8 *>(stream.data(index));
+        if (!drain) {
+            if (stream.length(index) > UINT32_MAX) throw runtime_error("Oversize access unit");
+            in.uiStreamLen = static_cast<UINT32>(stream.length(index));
+            in.uiTimeStamp = index;
+            pending.push_back(index);
+        }
+
+        for (;;) {
+            out.uiBytsConsumed = 0;
+            out.eDecodeStatus = IH265D_STATUS_ERR_HANDLE;
+            const auto rc = SS_H265D_DecodeFrame(handle, &in, &out);
+            if (rc != IH265D_OK && rc != IH265D_NEED_MORE_BITS) fail("SS_H265D_DecodeFrame", rc);
+            if (out.uiBytsConsumed > in.uiStreamLen) throw runtime_error("Invalid HiSi input offset");
+            in.pStream += out.uiBytsConsumed;
+            in.uiStreamLen -= out.uiBytsConsumed;
+            if (out.eDecodeStatus == IH265D_STATUS_NEED_MORE_BITS) {
+                if (drain || in.uiStreamLen) throw runtime_error("Incomplete HEVC access unit");
+                return true;
             }
-            for (;;) {
-                const int code = avcodec_receive_frame(ctx.get(), frame.get());
-                if (code == AVERROR(EAGAIN) || code == AVERROR_EOF) break;
-                check(code);
-                if (frame->decode_error_flags || (frame->flags & AV_FRAME_FLAG_CORRUPT))
-                    throw runtime_error("Corrupt HEVC picture");
-                if (number >= end) throw runtime_error("Unexpected output picture");
-                const auto rate = ctx->framerate;
-                const double fps = rate.num > 0 && rate.den > 0 ? av_q2d(rate) : 0;
-                if (!total.frames) {
-                    total.width = frame->width;
-                    total.height = frame->height;
-                    total.fps = fps;
-                }
-                ++total.frames;
-                if (sink && !sink({*frame, number, fps})) return false;
-                ++number;
+            if (out.eDecodeStatus == IH265D_STATUS_NO_PICTURE) {
+                if (!drain || !pending.empty()) throw runtime_error("Missing decoded frames");
+                return true;
+            }
+            if (out.eDecodeStatus != IH265D_STATUS_GETDISPLAY || pending.empty() || out.bIsError)
+                throw runtime_error("Invalid HiSi output picture");
+            const auto w = out.uiDecWidth, h = out.uiDecHeight;
+            if (!w || !h || w > s.width || h > s.height || out.uiYStride < w ||
+                out.uiUVStride < (w + 1) / 2 || !out.pucOutYUV[0] || !out.pucOutYUV[1] ||
+                !out.pucOutYUV[2] || out.uiBitDepthC != out.uiBitDepthY ||
+                (out.uiBitDepthY != 8 && out.uiBitDepthY != 10))
+                throw runtime_error("Invalid HiSi YUV format");
+            if (!result.frames) {
+                result.width = w;
+                result.height = h;
+                result.fps = s.fps;
+            }
+            ++result.frames;
+            const auto number = pending.front();
+            pending.pop_front();
+            if (sink) {
+                Frame frame{{out.pucOutYUV[0], out.pucOutYUV[1], out.pucOutYUV[2]},
+                            {out.uiYStride, out.uiUVStride, out.uiUVStride},
+                            w, h, out.uiBitDepthY, s.matrix, s.fullRange};
+                if (!sink({frame, number, s.fps})) return false;
             }
         }
-        if (number != end) throw runtime_error("Missing decoded frames (incomplete or unsupported stream)");
-        return true;
     }
-
-    void reset() { avcodec_flush_buffers(ctx.get()); }
 };
 } // namespace
 
@@ -141,51 +190,47 @@ Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start)
     if (start >= stream.size() || stream.restart(start) != start)
         throw runtime_error("Invalid starting picture");
     const auto &groups = stream.groups();
+    const auto &s = stream.sequence();
     const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
-    if (opt.qsv || start) opt.jobs = 1;
-    if (!opt.jobs) opt.jobs = opt.threads ? 1 : std::min(cores, 20u);
+    if (start || (opt.threads && !opt.jobs)) opt.jobs = 1;
+    if (!opt.jobs) {
+        // Bound concurrent HiSi picture buffers on high-resolution streams.
+        const size_t perChannel = (32u << 20) + size_t(s.width + 256) * (s.height + 256)
+            * (s.depth > 8 ? 3 : 2) * (s.references + 8);
+        const auto budget = std::max(1u, unsigned((1536u << 20) / perChannel));
+        opt.jobs = std::min({cores, budget, 20u});
+    }
     opt.jobs = static_cast<unsigned>(std::min<size_t>(opt.jobs, groups.size()));
-    if (opt.qsv) opt.threads = 1;
-    // Small pictures in a single prediction chain cost less than dispatching
-    // and synchronizing a pool of frame threads.
-    if (!opt.threads) {
-        const bool small = stream.bytes() / stream.size() < 4096;
-        opt.threads = opt.jobs == 1 && !small ? std::min(cores, 12u) : 1;
-    }
-    Result result{};
-    result.jobs = opt.jobs;
-    result.threads = opt.threads;
-    if (opt.jobs == 1) {
-        Decoder(opt).run(stream, start, stream.size(), sink, result);
-        return result;
-    }
+    if (!opt.threads) opt.threads = opt.jobs == 1 ? 2 : 1;
 
-    // Workers claim the next independent group as they finish. The first group
-    // is assigned to worker 0 so its metadata always describes the first frame.
+    // Each worker keeps its own HiSi channel across independent IDR groups.
+    // Retain delayed output until the channel is fully drained at EOF.
     std::atomic_size_t next{opt.jobs};
     std::atomic_bool cancelled{false};
-    auto worker = [&](size_t g) {
+    auto worker = [&](unsigned channel) {
         Result local{};
-        Decoder decoder(opt);
-        while (g < groups.size() && !cancelled.load()) {
-            size_t end = g + 1 < groups.size() ? groups[g + 1] : stream.size();
-            if (!decoder.run(stream, groups[g], end, sink, local)) {
-                cancelled = true;
-                break;
+        Decoder decoder(s, channel, opt.threads == 2);
+        size_t g = channel;
+        for (;;) {
+            const size_t first = opt.jobs == 1 ? start : groups[g];
+            const size_t end = opt.jobs == 1 || g + 1 == groups.size() ? stream.size() : groups[g + 1];
+            for (size_t i = first; i < end; ++i) {
+                if (cancelled || !decoder.submit(stream, i, sink, local)) {
+                    cancelled = true;
+                    return local;
+                }
             }
-            g = next.fetch_add(1);
-            if (g < groups.size()) decoder.reset();
+            if (opt.jobs == 1 || (g = next.fetch_add(1)) >= groups.size()) break;
         }
+        if (!decoder.submit(stream, stream.size(), sink, local)) cancelled = true;
         return local;
     };
     std::vector<std::future<Result>> tasks;
     for (unsigned i = 1; i < opt.jobs; ++i)
         tasks.push_back(std::async(std::launch::async, worker, i));
-    Result first = worker(0);
-    result.width = first.width;
-    result.height = first.height;
-    result.fps = first.fps;
-    result.frames = first.frames;
+    Result result = worker(0);
+    result.jobs = opt.jobs;
+    result.threads = opt.threads;
     for (auto &task : tasks) result.frames += task.get().frames;
     return result;
 }
