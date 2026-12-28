@@ -14,10 +14,35 @@
 #include <vector>
 #include <windows.h>
 
+// Time in the calling thread can exclude work performed asynchronously.
+// Keep the raw operands together so the UI can distinguish this estimate
+// from an unthrottled wall-clock measurement.
+struct DecodeSample {
+    using Duration = std::chrono::steady_clock::duration;
+    size_t frames{};
+    Duration work{};
+
+    void add(Duration duration) {
+        ++frames;
+        work += duration;
+    }
+    double milliseconds() const {
+        return std::chrono::duration<double, std::milli>(work).count();
+    }
+    std::optional<double> estimatedFps() const {
+        if (work.count() <= 0) return std::nullopt;
+        return frames / std::chrono::duration<double>(work).count();
+    }
+    bool operator!=(const DecodeSample &other) const {
+        return frames != other.frames || work != other.work;
+    }
+};
+
 struct Surface {
     int width{}, height{}, depth{};
-    size_t index{}, total{}, bytes{}, decoded{};
-    double fps{}, decodeMs{};
+    size_t index{}, total{}, bytes{};
+    double fps{};
+    DecodeSample cumulative;
     std::optional<size_t> measuredFps;
     hevc::Backend backend = hevc::Backend::HiSi;
     std::wstring version;
@@ -31,21 +56,16 @@ struct Surface {
 class DecodeRate {
     using Clock = std::chrono::steady_clock;
     Clock::time_point start_;
-    size_t frames_ = 0;
-    Clock::duration decoding_{};
-    std::optional<double> previous_;
+    DecodeSample current_, previous_;
 
 public:
     explicit DecodeRate(Clock::time_point start = Clock::now()) : start_(start) {}
 
-    std::optional<double> lastSecond(Clock::time_point now) {
+    DecodeSample lastSecond(Clock::time_point now) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - start_);
         if (elapsed.count() > 0) {
-            previous_.reset();
-            if (elapsed.count() == 1 && decoding_.count() > 0)
-                previous_ = frames_ / std::chrono::duration<double>(decoding_).count();
-            frames_ = 0;
-            decoding_ = {};
+            previous_ = elapsed.count() == 1 ? current_ : DecodeSample{};
+            current_ = {};
             start_ += elapsed;
         }
         return previous_;
@@ -53,8 +73,7 @@ public:
 
     void record(Clock::time_point now, Clock::duration work) {
         lastSecond(now);
-        decoding_ += work;
-        ++frames_;
+        current_.add(work);
     }
 };
 
@@ -68,7 +87,7 @@ public:
     void request(const std::filesystem::path &path, size_t target, bool reopen = false,
                  hevc::Backend backend = hevc::Backend::HiSi, bool measure = false);
     bool take(std::unique_ptr<Surface> &current);
-    std::optional<double> lastSecond();
+    DecodeSample lastSecond();
     void resetRate();
     std::string error();
 

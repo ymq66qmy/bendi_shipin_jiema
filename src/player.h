@@ -53,7 +53,7 @@ private:
     Playback playback;
     std::filesystem::path path;
     std::unique_ptr<Surface> frame;
-    std::optional<double> estimatedFps;
+    DecodeSample lastSecond;
     bool measuring = false, measureFailed = false;
     State state = State::Empty;
     PlayerSettings settings;

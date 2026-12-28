@@ -101,7 +101,7 @@ void Player::requestFrame(bool reopen, bool measure) {
     waiting = true;
     measuring = measure;
     measureFailed = false;
-    estimatedFps.reset();
+    lastSecond = {};
     playback.request(path, target, reopen, backend, measure);
 }
 
@@ -192,9 +192,9 @@ void Player::selectFps(A a) {
 void Player::tick() {
     if (dragging || (!waiting && state != S::Playing)) return;
     if (state == S::Playing && !measuring) {
-        const auto speed = playback.lastSecond();
-        if (estimatedFps != speed) {
-            estimatedFps = speed;
+        const auto sample = playback.lastSecond();
+        if (lastSecond != sample) {
+            lastSecond = sample;
             update();
         }
     }
@@ -270,7 +270,7 @@ void Player::invoke(A a) {
             else {
                 if (state == S::Ended) seek(0);
                 playback.resetRate();
-                estimatedFps.reset();
+                lastSecond = {};
                 state = S::Playing;
                 next = Clock::now();
             }

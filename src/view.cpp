@@ -136,7 +136,7 @@ struct Canvas {
     }
 
     void details(const Layout &l, const Surface &f, double rate, State state,
-                 std::optional<double> estimatedFps, const Text &measurement) {
+                 const DecodeSample &lastSecond, const Text &measurement) {
         const int x = l.w - l.side;
         const int h = l.h - l.bottom - l.top;
         box({x, l.top, l.side, h}, side);
@@ -156,8 +156,8 @@ struct Canvas {
         y += 35;
         row(L"编码", L"H.265 / HEVC");
         row(L"分辨率", std::to_wstring(f.width) + L" × " + std::to_wstring(f.height));
-        row(L"码流帧率", f.fps > 0 ? fpsText(f.fps) + L" fps" : L"未知");
-        row(L"播放帧率", fpsText(rate) + L" fps");
+        row(L"码流帧率", f.fps > 0 ? fpsText(f.fps) + L" 帧/s" : L"未知");
+        row(L"播放帧率", fpsText(rate) + L" 帧/s");
         row(L"像素格式", f.format + L"  ·  " + std::to_wstring(f.depth) + L" bit");
         row(L"文件大小", decimal(f.bytes / 1048576.0) + L" MiB");
         row(L"当前帧", std::to_wstring(f.index + 1) + L" / " + std::to_wstring(f.total));
@@ -167,11 +167,27 @@ struct Canvas {
         label(L"本次解码", {x + 18, y, 110, 26}, 15, paper, StringAlignmentNear, true);
         y += 33;
         row(L"解码器", (f.backend == hevc::Backend::HiSi ? L"HiSi  " : L"FFmpeg  ") + f.version);
-        row(L"已解码", std::to_wstring(f.decoded));
-        row(L"解码用时", decimal(f.decodeMs, 1) + L" ms");
-        row(L"平均解码速度", decimal(1000.0 * f.decoded / std::max(0.001, f.decodeMs), 1) + L" fps");
-        row(L"上秒速度估算", estimatedFps ? decimal(*estimatedFps, 1) + L" fps" : L"—");
         row(L"满速实测", measurement, accent);
+
+        y += 4;
+        box({x + 14, y, l.side - 28, gap}, border, 5);
+        label(L"播放统计", {x + 18, y, 65, gap}, 13, secondary);
+        label(L"解码帧数", {x + 18, y + gap, 65, gap}, 13, secondary);
+        label(L"调用耗时", {x + 18, y + 2 * gap, 65, gap}, 13, secondary);
+        label(L"估算速度", {x + 18, y + 3 * gap, 65, gap}, 13, secondary);
+        auto column = [&](int left, const Text &name, const DecodeSample &sample) {
+            auto cell = [&](int i, const Text &text) {
+                label(text, {left, y + i * gap, 82, gap}, text.size() > 10 ? 12 : 13,
+                      paper, StringAlignmentFar, false, i != 0);
+            };
+            const auto speed = sample.estimatedFps();
+            cell(0, name);
+            cell(1, sample.frames ? std::to_wstring(sample.frames) + L" 帧" : L"—");
+            cell(2, sample.frames ? decimal(sample.milliseconds(), 3) + L" ms" : L"—");
+            cell(3, speed ? decimal(*speed, 1) + L" 帧/s" : L"—");
+        };
+        column(x + 77, L"本次累计", f.cumulative);
+        column(x + 162, L"上一秒", lastSecond);
     }
 
     void fpsPicker(const Layout &l, const PlaybackFps &setting, double source, A hot) {
@@ -181,7 +197,7 @@ struct Canvas {
         box(panelBox, Color(65, 77, 93), 13);
         box({x + 1, y + 1, panelBox.w - 2, panelBox.h - 2}, side, 12);
         label(L"播放帧率", {x + 14, y + 4, 130, 34}, 15, paper, StringAlignmentNear, true);
-        label(L"fps", {x + 210, y + 4, 64, 34}, 14, secondary, StringAlignmentFar, false, true);
+        label(L"帧/s", {x + 210, y + 4, 64, 34}, 14, secondary, StringAlignmentFar, false, true);
         for (A a : {A::FixedFps, A::SourceFps}) {
             const bool fixed = a == A::FixedFps;
             const bool selected = fixed != setting.followSource;
@@ -195,7 +211,7 @@ struct Canvas {
             if (fixed) {
                 label(fpsText(setting.fixed), {x + 171, b.y, 77, b.h}, 15, ink, StringAlignmentCenter, true, true);
             } else {
-                label(source > 0 ? fpsText(source) + L" fps" : L"未知，默认 25 fps",
+                label(source > 0 ? fpsText(source) + L" 帧/s" : L"未知，默认 25 帧/s",
                       {b.x + 122, b.y, 142, b.h}, 13, selected ? accent : secondary, StringAlignmentFar);
             }
         }
@@ -254,8 +270,8 @@ void Player::paint(HDC output) {
         if (!frame) c.splash(l, waiting, failure, hot(A::Select));
         if (showInfo) {
             const Text measurement = measuring ? L"测速中…" : measureFailed ? L"测速失败" :
-                frame->measuredFps ? std::to_wstring(*frame->measuredFps) + L" fps" : L"—";
-            c.details(l, *frame, fps(), state, estimatedFps, measurement);
+                frame->measuredFps ? std::to_wstring(*frame->measuredFps) + L" 帧/s" : L"—";
+            c.details(l, *frame, fps(), state, lastSecond, measurement);
             const auto button = l.bounds(A::Measure);
             c.box(button, hot(A::Measure) && !waiting ? Color(39, 83, 82) : active, 7);
             c.label(measuring ? L"测速中…" : L"满速测 1 秒", button, 13, waiting ? secondary : accent,
@@ -333,7 +349,7 @@ void Player::paint(HDC output) {
         c.label(frameRate.followSource ? L"自动" : L"固定", {selector.x + 9, selector.y, 37, selector.h},
                 13, frameRate.followSource ? accent : secondary, StringAlignmentCenter);
         const auto selectedFps = fpsText(fps());
-        c.label(selectedFps + L" fps", {selector.x + 41, selector.y, 78, selector.h},
+        c.label(selectedFps + L" 帧/s", {selector.x + 41, selector.y, 78, selector.h},
                 selectedFps.size() > 5 ? 12 : 14, paper, StringAlignmentCenter, true, true);
         if (frame && (dragging || hot(A::Timeline))) {
             const int tip = std::clamp(mouseX - 44, 5, l.w - 93);

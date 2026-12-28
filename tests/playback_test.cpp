@@ -13,19 +13,30 @@ void require(bool ok, const char *message) {
 void testDecodeRate() {
     using namespace std::chrono_literals;
     const std::chrono::steady_clock::time_point start{};
+    DecodeSample sample;
+    require(!sample.estimatedFps(), "Empty sample displayed a speed");
+    sample.add(2ms);
+    sample.add(3ms);
+    sample.add(10ms);
+    require(sample.frames == 3 && sample.milliseconds() == 15 && sample.estimatedFps() == 200,
+            "Expected three frames per 15 ms to yield 200 frames per second");
     DecodeRate counter(start);
     counter.record(start + 2ms, 2ms);
     counter.record(start + 999ms, 3ms);
-    require(!counter.lastSecond(start + 999ms), "Published an incomplete second");
+    require(!counter.lastSecond(start + 999ms).estimatedFps(), "Published an incomplete second");
     counter.record(start + 1s, 10ms);
-    require(counter.lastSecond(start + 1s) == 400, "Expected two frames per five ms of decoder work");
-    require(counter.lastSecond(start + 1999ms) == 400, "Reading changed the sampling interval");
-    require(counter.lastSecond(start + 2070ms) == 100, "Rate includes an older interval");
-    require(!counter.lastSecond(start + 3s), "Timer delay moved the boundary");
+    auto first = counter.lastSecond(start + 1s);
+    require(first.frames == 2 && first.milliseconds() == 5, "Incorrect first-second sample");
+    require(first.estimatedFps() == 400, "Expected two frames per five ms of decoder work");
+    require(counter.lastSecond(start + 1999ms).estimatedFps() == 400, "Reading changed the sampling interval");
+    auto second = counter.lastSecond(start + 2070ms);
+    require(second.frames == 1 && second.milliseconds() == 10, "Samples accumulated across seconds");
+    require(second.estimatedFps() == 100, "Rate includes an older interval");
+    require(!counter.lastSecond(start + 3s).estimatedFps(), "Timer delay moved the boundary");
     counter.record(start + 3200ms, 10ms);
     counter.record(start + 5500ms, 4ms);
-    require(!counter.lastSecond(start + 5500ms), "Stale count after idle interval");
-    require(counter.lastSecond(start + 6s) == 250, "Lost first frame after idle interval");
+    require(!counter.lastSecond(start + 5500ms).estimatedFps(), "Stale count after idle interval");
+    require(counter.lastSecond(start + 6s).estimatedFps() == 250, "Lost first frame after idle interval");
 }
 } // namespace
 
@@ -129,7 +140,7 @@ int wmain(int argc, wchar_t **argv) try {
 #ifdef WITH_FFMPEG
     playback.request(root / "record.h265", 6, false, hevc::Backend::FFmpeg);
     read(6);
-    require(frame->backend == hevc::Backend::FFmpeg && frame->decoded == 1, "Wrong FFmpeg IDR position");
+    require(frame->backend == hevc::Backend::FFmpeg && frame->cumulative.frames == 1, "Wrong FFmpeg IDR position");
 #endif
     return 0;
 } catch (const std::exception &e) {

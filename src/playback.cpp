@@ -142,7 +142,7 @@ void Playback::request(const std::filesystem::path &path, size_t target, bool re
     changed_.notify_one();
 }
 
-std::optional<double> Playback::lastSecond() {
+DecodeSample Playback::lastSecond() {
     std::lock_guard lock(mutex_);
     return rate_.lastSecond(Clock::now());
 }
@@ -212,13 +212,11 @@ void Playback::run() {
             const auto number = pos == std::string::npos ? version :
                 version.substr(pos, version.find_first_not_of("0123456789.", pos) - pos);
             const std::wstring label(number.begin(), number.end());
-            size_t decoded = 0;
-            double decodeMs = 0;
+            DecodeSample cumulative;
             auto start = Clock::now();
             auto consume = [&](const hevc::Picture &picture) {
                 const auto work = Clock::now() - start;
-                decodeMs += std::chrono::duration<double, std::milli>(work).count();
-                ++decoded;
+                cumulative.add(work);
                 std::unique_lock guard(mutex_);
                 auto cancelled = [&] { return quit_ || active != generation_; };
                 if (cancelled()) return false;
@@ -240,8 +238,7 @@ void Playback::run() {
                     frame->total = stream->size();
                     frame->bytes = stream->bytes();
                     frame->fps = picture.fps;
-                    frame->decoded = decoded;
-                    frame->decodeMs = decodeMs;
+                    frame->cumulative = cumulative;
                     frame->measuredFps = measuredFps;
                     guard.lock();
                     if (cancelled()) return false;
