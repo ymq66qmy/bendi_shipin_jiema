@@ -9,9 +9,28 @@ namespace {
 void require(bool ok, const char *message) {
     if (!ok) throw std::runtime_error(message);
 }
+
+void testDecodeRate() {
+    using namespace std::chrono_literals;
+    const std::chrono::steady_clock::time_point start{};
+    DecodeRate counter(start);
+    counter.record(start);
+    counter.record(start + 999ms);
+    require(!counter.lastSecond(start + 999ms), "Published an incomplete second");
+    counter.record(start + 1s);
+    require(counter.lastSecond(start + 1s) == 2, "Frame on boundary counted in the wrong second");
+    require(counter.lastSecond(start + 1999ms) == 2, "Reading changed the sampling interval");
+    require(counter.lastSecond(start + 2070ms) == 1, "Rate includes an older interval");
+    require(counter.lastSecond(start + 3s) == 0, "Timer delay moved the boundary");
+    counter.record(start + 3200ms);
+    counter.record(start + 5500ms);
+    require(counter.lastSecond(start + 5500ms) == 0, "Stale count after idle interval");
+    require(counter.lastSecond(start + 6s) == 1, "Lost first frame after idle interval");
+}
 } // namespace
 
 int wmain(int argc, wchar_t **argv) try {
+    testDecodeRate();
     require(argc == 2, "Expected path to sample directory");
     const std::filesystem::path root(argv[1]);
     const auto test = root / "test.h265";

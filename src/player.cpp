@@ -94,18 +94,23 @@ void Player::title() const {
     SetWindowTextW(hwnd, caption.c_str());
 }
 
+void Player::requestFrame(bool reopen) {
+    waiting = true;
+    decodedLastSecond.reset();
+    playback.request(path, target, reopen, backend);
+}
+
 void Player::open(const std::filesystem::path &file) {
     if (file.empty()) return;
     path = file;
     state = S::Playing;
     fpsMenu = false;
-    waiting = true;
     target = 0;
     dragging = false;
     failure.clear();
     frame.reset();
     title();
-    playback.request(path, 0, true, backend);
+    requestFrame(true);
     schedule();
     update();
 }
@@ -127,8 +132,7 @@ void Player::switchDecoder(hevc::Backend selected) {
             open(path);
             return;
         }
-        waiting = true;
-        playback.request(path, target, false, backend);
+        requestFrame();
     }
     update();
 }
@@ -150,8 +154,7 @@ void Player::seek(size_t index) {
     if (!frame) return;
     target = std::min(index, frame->total - 1);
     if (state == S::Ended || (state == S::Stopped && target)) state = S::Paused;
-    waiting = true;
-    playback.request(path, target, false, backend);
+    requestFrame();
     update();
 }
 
@@ -183,6 +186,13 @@ void Player::selectFps(A a) {
 
 void Player::tick() {
     if (dragging || (!waiting && state != S::Playing)) return;
+    if (state == S::Playing) {
+        const auto speed = playback.lastSecond();
+        if (decodedLastSecond != speed) {
+            decodedLastSecond = speed;
+            update();
+        }
+    }
     const auto now = Clock::now();
     if (!waiting && now < next) return;
     if (!waiting && frame && frame->index + 1 == frame->total) {
@@ -246,6 +256,8 @@ void Player::invoke(A a) {
             if (state == S::Playing) state = S::Paused;
             else {
                 if (state == S::Ended) seek(0);
+                playback.resetRate();
+                decodedLastSecond.reset();
                 state = S::Playing;
                 next = Clock::now();
             }

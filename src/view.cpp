@@ -135,13 +135,14 @@ struct Canvas {
         }
     }
 
-    void details(const Layout &l, const Surface &f, double rate, State state) {
+    void details(const Layout &l, const Surface &f, double rate, State state,
+                 std::optional<size_t> decodedLastSecond) {
         const int x = l.w - l.side;
         const int h = l.h - l.bottom - l.top;
         box({x, l.top, l.side, h}, side);
         box({x, l.top, 1, h}, border);
         int y = l.top + 15;
-        int gap = std::clamp((h - 118) / 11, 21, 37);
+        int gap = std::clamp((h - 118) / 12, 20, 37);
         auto row = [&](const Text &name, const Text &value, Color ink = paper) {
             label(name, {x + 18, y, 95, gap}, 13, secondary);
             label(value, {x + 102, y, l.side - 122, gap}, 14, ink, StringAlignmentFar, false, true);
@@ -168,7 +169,8 @@ struct Canvas {
         row(L"解码器", (f.backend == hevc::Backend::HiSi ? L"HiSi  " : L"FFmpeg  ") + f.version);
         row(L"已解码", std::to_wstring(f.decoded));
         row(L"解码用时", decimal(f.decodeMs, 1) + L" ms");
-        row(L"解码速度", decimal(1000.0 * f.decoded / std::max(0.001, f.decodeMs), 1) + L" fps", accent);
+        row(L"平均解码速度", decimal(1000.0 * f.decoded / std::max(0.001, f.decodeMs), 1) + L" fps");
+        row(L"上秒解码速度", decodedLastSecond ? std::to_wstring(*decodedLastSecond) + L" fps" : L"—", accent);
     }
 
     void fpsPicker(const Layout &l, const PlaybackFps &setting, double source, A hot) {
@@ -249,7 +251,7 @@ void Player::paint(HDC output) {
         c.g.Clear(Color(5, 7, 11));
         auto hot = [&](A a) { return hover == a || pressed == a; };
         if (!frame) c.splash(l, waiting, failure, hot(A::Select));
-        if (showInfo) c.details(l, *frame, fps(), state);
+        if (showInfo) c.details(l, *frame, fps(), state, decodedLastSecond);
         c.box({0, 0, l.w, l.top}, panel);
         c.box({0, l.top - 1, l.w, 1}, border);
         c.box({25, 16, 32, 32}, accent, 9);

@@ -51,6 +51,7 @@ private:
     Playback playback;
     std::filesystem::path path;
     std::unique_ptr<Surface> frame;
+    std::optional<size_t> decodedLastSecond;
     State state = State::Empty;
     PlayerSettings settings;
     hevc::Backend backend = settings.decoder();
@@ -77,6 +78,7 @@ private:
     void schedule() const;
     void update() const { InvalidateRect(hwnd, nullptr, FALSE); }
     void choose();
+    void requestFrame(bool reopen = false);
     void switchDecoder(hevc::Backend selected);
     void tick();
     void invoke(Action action);

@@ -115,11 +115,22 @@ void Playback::request(const std::filesystem::path &path, size_t target, bool re
     reopen_ = reopen_ || reopen;
     ++generation_;
     error_.clear();
+    rate_ = DecodeRate{};
     while (!pending_.empty()) {
         spare_.push_back(std::move(pending_.front()));
         pending_.pop_front();
     }
     changed_.notify_one();
+}
+
+std::optional<size_t> Playback::lastSecond() {
+    std::lock_guard lock(mutex_);
+    return rate_.lastSecond(Clock::now());
+}
+
+void Playback::resetRate() {
+    std::lock_guard lock(mutex_);
+    rate_ = DecodeRate{};
 }
 
 bool Playback::take(std::unique_ptr<Surface> &current) {
@@ -172,6 +183,7 @@ void Playback::run() {
                 std::unique_lock guard(mutex_);
                 auto cancelled = [&] { return quit_ || active != generation_; };
                 if (cancelled()) return false;
+                rate_.record(Clock::now());
                 if (picture.number >= target) {
                     changed_.wait(guard, [&] { return cancelled() || pending_.size() < 3; });
                     if (cancelled()) return false;
