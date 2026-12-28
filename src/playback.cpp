@@ -134,6 +134,7 @@ void Playback::request(const std::filesystem::path &path, size_t target, bool re
     reopen_ = reopen_ || reopen;
     ++generation_;
     error_.clear();
+    retryOnCpu_ = false;
     rate_ = DecodeRate{};
     while (!pending_.empty()) {
         spare_.push_back(std::move(pending_.front()));
@@ -162,8 +163,9 @@ bool Playback::take(std::unique_ptr<Surface> &current) {
     return true;
 }
 
-std::string Playback::error() {
+std::string Playback::error(bool *retryOnCpu) {
     std::lock_guard lock(mutex_);
+    if (retryOnCpu) *retryOnCpu = retryOnCpu_;
     return error_;
 }
 
@@ -249,12 +251,14 @@ void Playback::run() {
                 return true;
             };
             // Feed one ordered stream and retain at most three converted frames.
-            const unsigned threads = backend == hevc::Backend::HiSi ? 2 : 3;
+            const unsigned threads = backend.gpu() ? 1 : backend == hevc::Backend::HiSi ? 2 : 3;
             hevc::decode(*stream, {1, threads, backend}, consume, stream->restart(target, backend));
         } catch (const std::exception &e) {
             std::lock_guard guard(mutex_);
             if (active == generation_ && !quit_) {
                 error_ = e.what();
+                // A failed file read or index is independent of the decoder.
+                retryOnCpu_ = backend.gpu() && stream && loaded == path;
                 PostMessageW(window_, ready, 0, 0);
             }
         }

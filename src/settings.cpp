@@ -20,7 +20,7 @@ PlayerSettings::PlayerSettings(const std::filesystem::path &root) {
 
 std::wstring PlayerSettings::read(const wchar_t *key) const {
     if (file_.empty()) return {};
-    wchar_t value[64]{};
+    wchar_t value[256]{};
     const auto n = GetPrivateProfileStringW(L"Playback", key, L"", value, std::size(value), file_.c_str());
     return n < std::size(value) - 1 ? value : L"";
 }
@@ -35,9 +35,15 @@ void PlayerSettings::write(const wchar_t *key, const wchar_t *value) const {
 
 hevc::Backend PlayerSettings::decoder() const {
 #ifdef WITH_FFMPEG
-    if (read(L"Decoder") == L"ffmpeg") {
+    const auto mode = read(L"Decoder");
+    if (mode == L"ffmpeg" || mode == L"gpu") {
         try {
             hevc::backendVersion(hevc::Backend::FFmpeg);
+            if (mode == L"gpu") {
+                const auto id = read(L"Adapter");
+                for (const auto &gpu : hevc::gpuAdapters())
+                    if (gpu.id == id && gpu.supports()) return {hevc::Backend::D3D11, gpu.index};
+            }
             return hevc::Backend::FFmpeg;
         } catch (const std::exception &) {
             // The optional runtime can be restored later. Keep the saved preference.
@@ -58,6 +64,13 @@ PlaybackFps PlayerSettings::frameRate() const {
 }
 
 void PlayerSettings::saveDecoder(hevc::Backend backend) const {
+    if (backend.gpu()) {
+        if (const auto *gpu = hevc::gpuAdapter(backend.adapter)) {
+            write(L"Adapter", gpu->id.c_str());
+            write(L"Decoder", L"gpu");
+        }
+        return;
+    }
     write(L"Decoder", backend == hevc::Backend::FFmpeg ? L"ffmpeg" : L"hisi");
 }
 

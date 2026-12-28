@@ -97,12 +97,30 @@ size_t Stream::restart(size_t frame, Backend backend) const {
 }
 
 const char *backendName(Backend backend) {
+    if (backend.gpu()) return "FFmpeg D3D11VA";
     return backend == Backend::HiSi ? "HiSi" : "FFmpeg";
 }
 
+#ifndef WITH_FFMPEG
+const std::vector<GpuAdapter> &gpuAdapters() {
+    static const std::vector<GpuAdapter> none;
+    return none;
+}
+#endif
+
+const GpuAdapter *gpuAdapter(int index) {
+    for (const auto &gpu : gpuAdapters())
+        if (gpu.index == index) return &gpu;
+    return nullptr;
+}
+
 std::string backendVersion(Backend backend) {
-    if (backend == Backend::FFmpeg) {
+    if (backend != Backend::HiSi) {
 #ifdef WITH_FFMPEG
+        if (backend.gpu()) {
+            const auto *gpu = gpuAdapter(backend.adapter);
+            if (!gpu || !gpu->supports()) throw runtime_error("No HEVC-capable D3D11 adapter selected");
+        }
         return ffmpegVersion();
 #else
         throw runtime_error("FFmpeg disabled in this build");
@@ -203,6 +221,12 @@ Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start)
         throw runtime_error("Invalid starting picture");
     const auto &groups = stream.groups(opt.backend);
     const auto &s = stream.sequence();
+    if (opt.backend.gpu()) {
+        const auto *gpu = gpuAdapter(opt.backend.adapter);
+        if (!gpu || !gpu->supports(s.depth)) throw runtime_error("GPU does not support this HEVC profile");
+        if (opt.jobs > 1 || opt.threads > 1) throw runtime_error("GPU mode uses one decoder session");
+        opt.jobs = opt.threads = 1;
+    }
     const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
     if (start || (opt.threads && !opt.jobs)) opt.jobs = 1;
     if (!opt.jobs) {
@@ -231,7 +255,7 @@ Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start)
             decoder = std::make_unique<HiSi>(s, channel, opt.threads == 2, sink);
         } else {
 #ifdef WITH_FFMPEG
-            decoder = makeFFmpeg(s, opt.threads, sink);
+            decoder = makeFFmpeg(s, opt, sink);
 #else
             throw runtime_error("FFmpeg disabled in this build");
 #endif

@@ -98,6 +98,15 @@ int wmain(int argc, wchar_t **argv) try {
     playback.request(test, 0, false, hevc::Backend::FFmpeg);
     for (size_t i = 0; i <= 44; ++i) read(i);
     require(!std::memcmp(frame->pixels.get(), reference.data(), bytes), "Incorrect FFmpeg seek picture");
+    for (const auto &gpu : hevc::gpuAdapters()) {
+        if (!gpu.supports(8)) continue;
+        const hevc::Backend hardware{hevc::Backend::D3D11, gpu.index};
+        playback.request(test, 44, false, hardware);
+        read(44);
+        require(frame->backend == hardware && !frame->measuredFps, "Incorrect GPU selection");
+        require(!std::memcmp(frame->pixels.get(), reference.data(), bytes), "GPU seek pixels differ from CPU");
+        read(45);
+    }
     playback.request(test, 44, false, hevc::Backend::HiSi);
     read(44);
     require(frame->backend == hevc::Backend::HiSi, "Failed to switch back to HiSi");

@@ -5,10 +5,12 @@
 #include <array>
 #include <chrono>
 
-enum class Action { None, Open, Select, HiSi, FFmpeg, Info, Measure, Timeline, Stop, Back, Play, Forward,
+enum class Action { None, Open, Select, Decoder, DecoderPanel, HiSi, FFmpeg, Info, Measure, Timeline, Stop, Back, Play, Forward,
                     Slower, Rate, Faster, Full, Fps, FpsPanel, FixedFps, SourceFps, FpsDown, FpsUp,
-                    FirstPreset, LastPreset = FirstPreset + PlaybackFps::presets.size() - 1 };
+                    FirstPreset, LastPreset = FirstPreset + PlaybackFps::presets.size() - 1, FirstGpu };
 constexpr Action presetAction(size_t i) { return Action(int(Action::FirstPreset) + i); }
+constexpr Action gpuAction(size_t i) { return Action(int(Action::FirstGpu) + i); }
+constexpr size_t gpuRow(Action a) { return size_t(int(a) - int(Action::FirstGpu)); }
 enum class State { Empty, Playing, Paused, Stopped, Ended, Failed };
 
 struct Box {
@@ -24,6 +26,9 @@ struct Layout {
     int baseline() const { return h - 48; }
     int middle() const { return top + (h - top - bottom) / 2; }
     bool fitsInfo() const { return h >= 540 && w >= 805; }
+    size_t gpuRows() const {
+        return std::min(hevc::gpuAdapters().size(), size_t(std::max(1, (h - 238) / 54)));
+    }
     int infoGap() const { return std::clamp((h - top - bottom - 118) / 13, 18, 37); }
     Box bounds(Action a) const;
 };
@@ -60,6 +65,9 @@ private:
     hevc::Backend backend = settings.decoder();
     PlaybackFps frameRate = settings.frameRate();
     bool fpsMenu = false;
+    bool decoderMenu = false;
+    size_t gpuOffset = 0;
+    std::wstring notice;
     double dpi = 1;
     int rate = 3;
     bool info = true, full = false, dragging = false, waiting = false;
@@ -83,6 +91,8 @@ private:
     void choose();
     void requestFrame(bool reopen = false, bool measure = false);
     void switchDecoder(hevc::Backend selected);
+    void cycleDecoder();
+    void showNotice(const wchar_t *text);
     void tick();
     void invoke(Action action);
     void seek(size_t index);

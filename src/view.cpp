@@ -27,6 +27,22 @@ Text fpsText(double fps) {
     return s;
 }
 
+Text cpuName() {
+    wchar_t name[160]{};
+    DWORD bytes = sizeof(name);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+                     L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, name, &bytes) != ERROR_SUCCESS)
+        return L"自动适配处理器";
+    return name;
+}
+
+#ifdef WITH_FFMPEG
+Text decoderLabel(hevc::Backend backend) {
+    if (backend.gpu()) return L"FFmpeg  ·  GPU " + std::to_wstring(backend.adapter);
+    return backend == hevc::Backend::HiSi ? L"海思  ·  CPU" : L"FFmpeg  ·  CPU";
+}
+#endif
+
 Text clockText(double seconds) {
     int n = int(seconds);
     wchar_t buffer[48];
@@ -166,7 +182,8 @@ struct Canvas {
         y += 12;
         label(L"本次解码", {x + 18, y, 110, 26}, 15, paper, StringAlignmentNear, true);
         y += 33;
-        row(L"解码器", (f.backend == hevc::Backend::HiSi ? L"HiSi  " : L"FFmpeg  ") + f.version);
+        row(f.backend.gpu() ? L"GPU 硬件解码" : L"CPU 软件解码",
+            (f.backend == hevc::Backend::HiSi ? L"HiSi  " : L"FFmpeg  ") + f.version);
         row(L"满速实测", measurement, accent);
 
         y += 4;
@@ -188,6 +205,55 @@ struct Canvas {
         };
         column(x + 77, L"本次累计", f.cumulative);
         column(x + 162, L"上一秒", lastSecond);
+    }
+
+    void decoderPicker(const Layout &l, hevc::Backend selected, int depth, size_t offset, A hot) {
+        const auto b = l.bounds(A::DecoderPanel);
+        const int x = b.x;
+        box({x - 3, b.y - 2, b.w + 6, b.h + 8}, Color(75, 0, 0, 0), 15);
+        box(b, Color(65, 77, 93), 13);
+        box({x + 1, b.y + 1, b.w - 2, b.h - 2}, side, 12);
+        static const auto processor = cpuName();
+        label(L"CPU 软件解码", {x + 15, 60, 109, 32}, 14, paper, StringAlignmentNear, true);
+        label(processor, {x + 123, 60, 231, 32}, 12, secondary, StringAlignmentFar);
+        auto option = [&](A a, bool chosen, bool enabled) {
+            const auto rect = l.bounds(a);
+            if (chosen || hot == a) box(rect, chosen ? active : border, 8);
+            const int cy = rect.y + rect.h / 2;
+            dot(x + 26, cy, 7, chosen ? accent : dim);
+            dot(x + 26, cy, 5, side);
+            if (chosen) dot(x + 26, cy, 3, accent);
+            return !enabled ? dim : chosen ? accent : paper;
+        };
+        for (auto a : {A::HiSi, A::FFmpeg}) {
+            const auto area = l.bounds(a);
+            const auto color = option(a, selected == (a == A::HiSi ? hevc::Backend::HiSi : hevc::Backend::FFmpeg), true);
+            label(a == A::HiSi ? L"海思  H.265" : L"FFmpeg  HEVC", {x + 42, area.y, 174, area.h}, 14, color);
+            label(a == A::HiSi ? L"海思 SDK" : L"CPU 自动优化",
+                  {x + 217, area.y, 132, area.h}, 12, secondary, StringAlignmentFar);
+        }
+        box({x + 17, 181, b.w - 34, 1}, border);
+        label(L"GPU 硬件解码", {x + 15, 184, 130, 32}, 14, paper, StringAlignmentNear, true);
+        const auto &gpus = hevc::gpuAdapters();
+        const auto rows = l.gpuRows();
+        label(gpus.size() > rows ? L"FFmpeg · D3D11VA  /  滚轮查看更多" : L"FFmpeg  ·  D3D11VA",
+              {x + 135, 184, 219, 32}, 12, secondary, StringAlignmentFar);
+        if (gpus.empty())
+            label(L"未检测到可用的 D3D11 视频设备", {x + 16, 218, 338, 48}, 14, secondary, StringAlignmentCenter);
+        for (size_t i = 0; i < rows; ++i) {
+            const auto &gpu = gpus[offset + i];
+            const bool enabled = gpu.supports(depth);
+            const auto a = gpuAction(i);
+            const auto area = l.bounds(a);
+            const auto ink = option(a, selected.gpu() && selected.adapter == gpu.index, enabled);
+            label(L"GPU " + std::to_wstring(gpu.index) + L"   " + gpu.name,
+                  {x + 42, area.y + 2, 309, 24}, 14, ink, StringAlignmentNear, true);
+            const Text capability = !gpu.supports() ? L"不支持 HEVC" :
+                !enabled ? L"不支持当前位深" : gpu.main && gpu.main10 ? L"HEVC  8 / 10 位" :
+                gpu.main ? L"HEVC  8 位" : L"HEVC  10 位";
+            label(gpu.vendor + L"   ·   " + capability,
+                  {x + 42, area.y + 25, 309, 22}, 12, enabled ? secondary : Color(255, 161, 126));
+        }
     }
 
     void fpsPicker(const Layout &l, const PlaybackFps &setting, double source, A hot) {
@@ -284,18 +350,18 @@ void Player::paint(HDC output) {
         c.label(L"HEVC 播放器", {66, 0, 124, l.top}, 17, paper, StringAlignmentNear, true);
         int filenameEnd = l.bounds(A::Open).x - 14;
 #ifdef WITH_FFMPEG
-        const Box first = l.bounds(A::HiSi);
-        const Box last = l.bounds(A::FFmpeg);
-        filenameEnd = first.x - 79;
-        c.label(L"解码器", {first.x - 64, 0, 52, l.top}, 14, secondary, StringAlignmentFar);
-        c.box({first.x - 2, first.y - 2, first.w + last.w + 4, first.h + 4}, Color(9, 14, 21), 10);
-        for (A a : {A::HiSi, A::FFmpeg}) {
-            const bool chosen = (a == A::HiSi) == (backend == hevc::Backend::HiSi);
-            const auto area = l.bounds(a);
-            if (chosen || hot(a)) c.box(area, chosen ? active : border, 8);
-            c.label(a == A::HiSi ? L"海思" : L"FFmpeg", area, 14,
-                    chosen ? accent : hot(a) ? paper : secondary, StringAlignmentCenter, chosen);
+        const auto pick = l.bounds(A::Decoder);
+        filenameEnd = pick.x - 14;
+        if (l.w >= 875) {
+            c.label(L"解码方式", {pick.x - 82, 0, 70, l.top}, 14, secondary, StringAlignmentFar);
+            filenameEnd -= 80;
         }
+        c.box(pick, hot(A::Decoder) || decoderMenu ? Color(39, 83, 82) : active, 8);
+        c.label(decoderLabel(backend), {pick.x + 4, pick.y, pick.w - 30, pick.h}, 14,
+                accent, StringAlignmentCenter, true);
+        const int ax = pick.x + pick.w - 19, ay = decoderMenu ? -2 : 2;
+        c.line(ax - 4, 32 - ay, ax, 32 + ay, accent);
+        c.line(ax, 32 + ay, ax + 4, 32 - ay, accent);
 #endif
         if (!path.empty()) {
             c.box({200, 22, 1, 20}, border);
@@ -399,10 +465,18 @@ void Player::paint(HDC output) {
         StretchDIBits(dc, (int(vw * dpi) - w) / 2, int(l.top * dpi) + (int(vh * dpi) - h) / 2, w, h,
                       0, 0, frame->width, frame->height, frame->pixels.get(), &bi, DIB_RGB_COLORS, SRCCOPY);
     }
-    // The picker opens upward over both the timeline and the video surface.
-    if (fpsMenu) {
+    if (!notice.empty()) {
         Canvas c(dc, dpi);
-        c.fpsPicker(l, frameRate, sourceFps(), pressed != A::None ? pressed : hover);
+        const Box toast{(vw - 380) / 2, l.top + 14, 380, 38};
+        c.box(toast, panel, 9);
+        c.label(notice, toast, 14, paper, StringAlignmentCenter);
+    }
+    // Paint menus after the DIB, since both can overlap the video.
+    if (fpsMenu || decoderMenu) {
+        Canvas c(dc, dpi);
+        const auto current = pressed != A::None ? pressed : hover;
+        if (decoderMenu) c.decoderPicker(l, backend, frame ? frame->depth : 0, gpuOffset, current);
+        else c.fpsPicker(l, frameRate, sourceFps(), current);
     }
     BitBlt(output, 0, 0, width, height, dc, 0, 0, SRCCOPY);
 }

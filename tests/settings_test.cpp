@@ -33,6 +33,15 @@ int wmain() try {
     }
 #ifdef WITH_FFMPEG
     require(PlayerSettings(root).decoder() == Backend::FFmpeg, "Did not restore FFmpeg");
+    for (const auto &gpu : hevc::gpuAdapters()) {
+        if (!gpu.supports()) continue;
+        const Backend hardware{Backend::D3D11, gpu.index};
+        settings.saveDecoder(hardware);
+        require(PlayerSettings(root).decoder() == hardware, "Wrong GPU restored");
+    }
+    require(WritePrivateProfileStringW(L"Playback", L"Decoder", L"gpu", file.c_str()), "Cannot save GPU mode");
+    require(WritePrivateProfileStringW(L"Playback", L"Adapter", L"removed", file.c_str()), "Cannot save adapter");
+    require(PlayerSettings(root).decoder() == Backend::FFmpeg, "Missing GPU should use FFmpeg CPU");
 #else
     require(PlayerSettings(root).decoder() == Backend::HiSi, "Failed to fall back to HiSi");
 #endif

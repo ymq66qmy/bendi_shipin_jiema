@@ -1,10 +1,13 @@
 #include "channel.h"
 #include <cstring>
 #include <windows.h>
+#include <d3d11.h>
+#include <wrl/client.h>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
+#include <libavutil/hwcontext_d3d11va.h>
 }
 
 namespace hevc {
@@ -46,7 +49,11 @@ struct Api {
     IMPORT(util, av_strerror);
     IMPORT(util, av_frame_alloc);
     IMPORT(util, av_frame_free);
+    IMPORT(util, av_frame_unref);
+    IMPORT(util, av_hwdevice_ctx_create);
+    IMPORT(util, av_hwframe_transfer_data);
     IMPORT(codec, avcodec_find_decoder);
+    IMPORT(codec, avcodec_get_hw_config);
     IMPORT(codec, avcodec_alloc_context3);
     IMPORT(codec, avcodec_free_context);
     IMPORT(codec, avcodec_open2);
@@ -76,19 +83,133 @@ template<class T> struct Free {
     void operator()(T *p) const { freeObject(&p); }
 };
 
+AVPixelFormat hardwareFormat(AVCodecContext *, const AVPixelFormat *formats) {
+    for (; *formats != AV_PIX_FMT_NONE; ++formats)
+        if (*formats == AV_PIX_FMT_D3D11) return *formats;
+    return AV_PIX_FMT_NONE; // Never label a silent software fallback as GPU.
+}
+
+void attachGpu(AVCodecContext *context, const AVCodec *codec, const GpuAdapter &gpu) {
+    const auto &av = api();
+    for (int i = 0; ; ++i) {
+        const auto *cfg = av.avcodec_get_hw_config(codec, i);
+        if (!cfg) throw std::runtime_error("FFmpeg HEVC D3D11VA unavailable");
+        if (cfg->device_type == AV_HWDEVICE_TYPE_D3D11VA && cfg->pix_fmt == AV_PIX_FMT_D3D11 &&
+            (cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) break;
+    }
+    check(av.av_hwdevice_ctx_create(&context->hw_device_ctx, AV_HWDEVICE_TYPE_D3D11VA,
+                                   std::to_string(gpu.index).c_str(), nullptr, 0));
+    // Verify identity in case the DXGI order changed since the menu was built.
+    auto *hw = reinterpret_cast<AVHWDeviceContext *>(context->hw_device_ctx->data);
+    auto *device = static_cast<AVD3D11VADeviceContext *>(hw->hwctx)->device;
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC desc{};
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(dxgi.GetAddressOf()))) ||
+        FAILED(dxgi->GetAdapter(&adapter)) || FAILED(adapter->GetDesc(&desc)) ||
+        (uint64_t(uint32_t(desc.AdapterLuid.HighPart)) << 32 | desc.AdapterLuid.LowPart) != gpu.luid)
+        throw std::runtime_error("Selected GPU changed or was removed");
+    context->get_format = hardwareFormat;
+}
+
 class FFmpeg final : public Channel {
     const Api &av = api();
     std::unique_ptr<AVCodecContext, Free<AVCodecContext>> context{nullptr, {av.avcodec_free_context}};
     std::unique_ptr<AVPacket, Free<AVPacket>> packet{av.av_packet_alloc(), {av.av_packet_free}};
     std::unique_ptr<AVFrame, Free<AVFrame>> frame{av.av_frame_alloc(), {av.av_frame_free}};
+    std::unique_ptr<AVFrame, Free<AVFrame>> download{nullptr, {av.av_frame_free}};
+    // Keep subsequent pictures in flight before blocking on a GPU readback.
+    std::vector<std::unique_ptr<AVFrame, Free<AVFrame>>> surfaces;
+    size_t head = 0, queued = 0;
+    int allocWidth = 0, allocHeight = 0;
+    std::vector<uint8_t> chroma8;
+    std::vector<uint16_t> planar10;
+
+    bool displayGpu(const AVFrame &surface) {
+        if (surface.format != AV_PIX_FMT_D3D11 || !surface.hw_frames_ctx)
+            throw std::runtime_error("Expected D3D11 hardware frame");
+        const auto *pool = reinterpret_cast<const AVHWFramesContext *>(surface.hw_frames_ctx->data);
+        if (allocWidth != pool->width || allocHeight != pool->height ||
+            download->width != surface.width || download->height != surface.height ||
+            download->format != pool->sw_format) {
+            av.av_frame_unref(download.get());
+            allocWidth = pool->width;
+            allocHeight = pool->height;
+        }
+        check(av.av_hwframe_transfer_data(download.get(), &surface, 0));
+        const auto &raw = *download;
+        const bool ten = raw.format == AV_PIX_FMT_P010LE;
+        const unsigned w = surface.width, h = surface.height, cw = (w + 1) / 2, ch = (h + 1) / 2;
+        if ((!ten && raw.format != AV_PIX_FMT_NV12) || ten != (sequence.depth == 10) ||
+            !w || !h || w > sequence.width || h > sequence.height ||
+            !raw.data[0] || !raw.data[1] || raw.linesize[0] < int(w * (ten ? 2 : 1)) ||
+            raw.linesize[1] < int(cw * (ten ? 4 : 2)) || raw.height < int(h))
+            throw std::runtime_error("Invalid D3D11 NV12/P010 output");
+        Frame image{{}, {w, cw, cw}, w, h, ten ? 10u : 8u, unsigned(surface.colorspace),
+                    surface.color_range == AVCOL_RANGE_JPEG};
+        // Match the planar, low-bit-aligned samples consumed by the shared
+        // renderer and CRC verifier. Keep the NV12 luma plane in place.
+        if (ten) {
+            planar10.resize(size_t(w) * h + 2 * cw * ch);
+            auto *y = planar10.data(), *u = y + size_t(w) * h, *v = u + cw * ch;
+            for (unsigned r = 0; r < h; ++r) {
+                const auto *src = reinterpret_cast<const uint16_t *>(raw.data[0] + r * raw.linesize[0]);
+                for (unsigned x = 0; x < w; ++x) y[r * w + x] = src[x] >> 6;
+            }
+            for (unsigned r = 0; r < ch; ++r) {
+                const auto *src = reinterpret_cast<const uint16_t *>(raw.data[1] + r * raw.linesize[1]);
+                for (unsigned x = 0; x < cw; ++x) {
+                    u[r * cw + x] = src[x * 2] >> 6;
+                    v[r * cw + x] = src[x * 2 + 1] >> 6;
+                }
+            }
+            image.planes[0] = reinterpret_cast<const uint8_t *>(y);
+            image.planes[1] = reinterpret_cast<const uint8_t *>(u);
+            image.planes[2] = reinterpret_cast<const uint8_t *>(v);
+        } else {
+            chroma8.resize(2 * cw * ch);
+            auto *u = chroma8.data(), *v = u + cw * ch;
+            for (unsigned r = 0; r < ch; ++r) {
+                const auto *src = raw.data[1] + r * raw.linesize[1];
+                for (unsigned x = 0; x < cw; ++x) {
+                    u[r * cw + x] = src[x * 2];
+                    v[r * cw + x] = src[x * 2 + 1];
+                }
+            }
+            image.planes[0] = raw.data[0];
+            image.stride[0] = raw.linesize[0];
+            image.planes[1] = u;
+            image.planes[2] = v;
+        }
+        return display(image);
+    }
+
+    bool readOldest() {
+        auto *surface = surfaces[head].get();
+        const bool keepGoing = displayGpu(*surface);
+        av.av_frame_unref(surface);
+        head = (head + 1) % surfaces.size();
+        --queued;
+        return keepGoing;
+    }
 
 public:
-    FFmpeg(const Sequence &s, unsigned threads, const Sink &sink) : Channel(s, sink) {
+    FFmpeg(const Sequence &s, const Options &options, const Sink &sink) : Channel(s, sink) {
         const AVCodec *codec = av.avcodec_find_decoder(AV_CODEC_ID_HEVC);
         if (!codec) throw std::runtime_error("FFmpeg HEVC decoder unavailable");
         context.reset(av.avcodec_alloc_context3(codec));
         if (!context || !packet || !frame) throw std::bad_alloc();
-        context->thread_count = int(threads);
+        if (options.backend.gpu()) {
+            context->extra_hw_frames = 3;
+            for (int i = 0; i <= context->extra_hw_frames; ++i) {
+                surfaces.emplace_back(av.av_frame_alloc(), Free<AVFrame>{av.av_frame_free});
+                if (!surfaces.back()) throw std::bad_alloc();
+            }
+            download.reset(av.av_frame_alloc());
+            if (!download) throw std::bad_alloc();
+            attachGpu(context.get(), codec, *gpuAdapter(options.backend.adapter));
+        }
+        context->thread_count = int(options.threads);
         context->thread_type = FF_THREAD_FRAME;
         context->err_recognition = AV_EF_EXPLODE;
         check(av.avcodec_open2(context.get(), codec, nullptr));
@@ -109,11 +230,21 @@ public:
         }
         for (;;) {
             const int rc = av.avcodec_receive_frame(context.get(), frame.get());
-            if (rc == (drain ? AVERROR_EOF : AVERROR(EAGAIN))) return true;
+            if (rc == (drain ? AVERROR_EOF : AVERROR(EAGAIN))) {
+                while (drain && queued) {
+                    if (!readOldest()) return false;
+                }
+                return true;
+            }
             check(rc);
             const auto &f = *frame;
             if (f.decode_error_flags || (f.flags & AV_FRAME_FLAG_CORRUPT))
                 throw std::runtime_error("Corrupt FFmpeg picture");
+            if (download) {
+                frame.swap(surfaces[(head + queued) % surfaces.size()]);
+                if (++queued == surfaces.size() && !readOldest()) return false;
+                continue;
+            }
             const bool ten = f.format == AV_PIX_FMT_YUV420P10LE;
             if (!ten && f.format != AV_PIX_FMT_YUV420P && f.format != AV_PIX_FMT_YUVJ420P)
                 throw std::runtime_error("Expected planar 8/10 bit YUV 4:2:0");
@@ -132,8 +263,8 @@ public:
 };
 } // namespace
 
-std::unique_ptr<Channel> makeFFmpeg(const Sequence &s, unsigned threads, const Sink &sink) {
-    return std::make_unique<FFmpeg>(s, threads, sink);
+std::unique_ptr<Channel> makeFFmpeg(const Sequence &s, const Options &options, const Sink &sink) {
+    return std::make_unique<FFmpeg>(s, options, sink);
 }
 
 std::string ffmpegVersion() {

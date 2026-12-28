@@ -14,6 +14,8 @@ using S = State;
 Box Layout::bounds(A a) const {
     const int c = w / 2, y = baseline();
     const int left = std::min(226, c - 282), topY = y - 284;
+    const int panelX = w - 644;
+    if (a >= A::FirstGpu) return {panelX + 8, 218 + int(gpuRow(a)) * 54, 354, 50};
     if (a >= A::FirstPreset && a <= A::LastPreset) {
         const int i = int(a) - int(A::FirstPreset);
         return {left + 13 + (i % 4) * 68, topY + 88 + (i / 4) * 36, 62, 30};
@@ -25,8 +27,10 @@ Box Layout::bounds(A a) const {
         case A::FpsDown:   return {left + 139, topY + 44, 32, 32};
         case A::FpsUp:     return {left + 248, topY + 44, 32, 32};
         case A::SourceFps: return {left + 8, topY + 206, 276, 40};
-        case A::HiSi:     return {w - 426, 15, 66, 34};
-        case A::FFmpeg:   return {w - 360, 15, 86, 34};
+        case A::Decoder:  return {w - 452, 14, 178, 36};
+        case A::DecoderPanel: return {panelX, 56, 370, 170 + int(std::max<size_t>(1, gpuRows())) * 54};
+        case A::HiSi:     return {panelX + 8, 96, 354, 38};
+        case A::FFmpeg:   return {panelX + 8, 136, 354, 38};
         case A::Open:     return {w - 256, 14, 112, 36};
         case A::Info:     return {w - 132, 14, 108, 36};
         case A::Measure:  return {w - 122, top + 73 + 7 * infoGap(), 102, 28};
@@ -62,6 +66,19 @@ Layout Player::layout() const {
 
 A Player::hit(int x, int y) const {
     auto l = layout();
+#ifdef WITH_FFMPEG
+    if (l.bounds(A::Decoder).contains(x, y)) return A::Decoder;
+    if (decoderMenu && l.bounds(A::DecoderPanel).contains(x, y)) {
+        for (A a : {A::HiSi, A::FFmpeg})
+            if (l.bounds(a).contains(x, y)) return a;
+        for (size_t i = 0; i < l.gpuRows(); ++i) {
+            if (!l.bounds(gpuAction(i)).contains(x, y)) continue;
+            const auto &gpu = hevc::gpuAdapters()[gpuOffset + i];
+            if (gpu.supports(frame ? frame->depth : 0)) return gpuAction(i);
+        }
+        return A::DecoderPanel;
+    }
+#endif
     if (l.bounds(A::Fps).contains(x, y)) return A::Fps;
     if (frame && info && l.fitsInfo() && !waiting && l.bounds(A::Measure).contains(x, y))
         return A::Measure;
@@ -72,10 +89,6 @@ A Player::hit(int x, int y) const {
             if (l.bounds(presetAction(i)).contains(x, y)) return presetAction(i);
         return A::FpsPanel;
     }
-#ifdef WITH_FFMPEG
-    for (A a : {A::HiSi, A::FFmpeg})
-        if (l.bounds(a).contains(x, y)) return a;
-#endif
     for (A a : {A::Open, A::Full, A::Select, A::Info, A::Timeline, A::Stop,
                 A::Play, A::Back, A::Forward, A::Slower, A::Rate, A::Faster}) {
         if (a == A::Select && (frame || waiting)) continue;
@@ -110,6 +123,8 @@ void Player::open(const std::filesystem::path &file) {
     path = file;
     state = S::Playing;
     fpsMenu = false;
+    decoderMenu = false;
+    notice.clear();
     target = 0;
     dragging = false;
     failure.clear();
@@ -121,7 +136,12 @@ void Player::open(const std::filesystem::path &file) {
 }
 
 void Player::switchDecoder(hevc::Backend selected) {
-    if (backend == selected) return;
+    decoderMenu = false;
+    update();
+    if (backend == selected) {
+        settings.saveDecoder(backend);
+        return;
+    }
     try {
         // Check the optional runtime before discarding a working queue.
         hevc::backendVersion(selected);
@@ -131,6 +151,7 @@ void Player::switchDecoder(hevc::Backend selected) {
         return;
     }
     backend = selected;
+    notice.clear();
     settings.saveDecoder(backend);
     if (!path.empty()) {
         if (state == S::Failed) {
@@ -139,6 +160,21 @@ void Player::switchDecoder(hevc::Backend selected) {
         }
         requestFrame();
     }
+    update();
+}
+
+void Player::cycleDecoder() {
+    if (backend == hevc::Backend::HiSi) return switchDecoder(hevc::Backend::FFmpeg);
+    for (const auto &gpu : hevc::gpuAdapters()) {
+        if (gpu.index > backend.adapter && gpu.supports(frame ? frame->depth : 0))
+            return switchDecoder({hevc::Backend::D3D11, gpu.index});
+    }
+    switchDecoder(hevc::Backend::HiSi);
+}
+
+void Player::showNotice(const wchar_t *text) {
+    notice = text;
+    SetTimer(hwnd, 2, 4500, nullptr);
     update();
 }
 
@@ -209,8 +245,16 @@ void Player::tick() {
     bool changed = false;
     do {
         if (!playback.take(frame)) {
-            if (const auto error = playback.error(); !error.empty()) {
+            bool retryOnCpu = false;
+            if (const auto error = playback.error(&retryOnCpu); !error.empty()) {
+                if (retryOnCpu) {
+                    backend = hevc::Backend::FFmpeg;
+                    requestFrame();
+                    showNotice(L"GPU 硬解不可用，本次已切换至 FFmpeg CPU");
+                    return;
+                }
                 failure = L"无法解码此文件";
+                notice.clear();
                 if (error.find("Cannot open") != std::string::npos) failure = L"无法打开文件";
                 state = S::Failed;
                 schedule();
@@ -254,6 +298,20 @@ void Player::toggleFull() {
 }
 
 void Player::invoke(A a) {
+    if (a == A::Decoder) {
+        fpsMenu = false;
+        decoderMenu = !decoderMenu;
+        gpuOffset = 0;
+        update();
+        return;
+    }
+    if (a >= A::FirstGpu) {
+        const auto i = gpuOffset + gpuRow(a);
+        const auto &gpus = hevc::gpuAdapters();
+        if (i < gpus.size() && gpus[i].supports(frame ? frame->depth : 0))
+            switchDecoder({hevc::Backend::D3D11, gpus[i].index});
+        return;
+    }
     if (a >= A::Fps && a <= A::LastPreset) return selectFps(a);
     if (a == A::HiSi) return switchDecoder(hevc::Backend::HiSi);
     if (a == A::FFmpeg) return switchDecoder(hevc::Backend::FFmpeg);
@@ -291,7 +349,15 @@ void Player::invoke(A a) {
 
 LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
     switch (message) {
-        case WM_TIMER: case Playback::ready: tick(); return 0;
+        case WM_TIMER:
+            if (key == 2) {
+                KillTimer(hwnd, 2);
+                notice.clear();
+                update();
+                return 0;
+            }
+            [[fallthrough]];
+        case Playback::ready: tick(); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps;
@@ -301,9 +367,10 @@ LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
             return 0;
         }
         case WM_PRINTCLIENT: paint(reinterpret_cast<HDC>(key)); return 0;
-        case WM_SIZE: update(); return 0;
+        case WM_SIZE: decoderMenu = false; gpuOffset = 0; update(); return 0;
         case WM_KILLFOCUS:
             fpsMenu = false;
+            decoderMenu = false;
             hover = A::None;
             update();
             return 0;
@@ -327,6 +394,11 @@ LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
             return 0;
         }
         case WM_KEYDOWN:
+            if (decoderMenu) {
+                decoderMenu = false;
+                update();
+                if (key == VK_ESCAPE) return 0;
+            }
             if (key == 'R') {
                 if (!(data & (1L << 30))) invoke(A::Fps);
                 return 0;
@@ -349,8 +421,7 @@ LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
                 case 'I': invoke(A::Info); break;
 #ifdef WITH_FFMPEG
                 case 'D':
-                    if (!(data & (1L << 30)))
-                        invoke(backend == hevc::Backend::HiSi ? A::FFmpeg : A::HiSi);
+                    if (!(data & (1L << 30))) cycleDecoder();
                     break;
 #endif
                 case VK_LEFT: invoke(A::Back); break;
@@ -367,6 +438,16 @@ LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
             if (LOWORD(data) == HTCLIENT) {
                 SetCursor(LoadCursorW(nullptr, hover != A::None || dragging ? IDC_HAND : IDC_ARROW));
                 return TRUE;
+            }
+            break;
+        case WM_MOUSEWHEEL:
+            if (decoderMenu) {
+                const auto end = hevc::gpuAdapters().size() - layout().gpuRows();
+                if (GET_WHEEL_DELTA_WPARAM(key) < 0) gpuOffset = std::min(end, gpuOffset + 1);
+                else if (gpuOffset) --gpuOffset;
+                pressed = A::None;
+                update();
+                return 0;
             }
             break;
         case WM_MOUSEMOVE: {
@@ -387,6 +468,8 @@ LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
             const int y = int(std::lround(GET_Y_LPARAM(data) / dpi));
             pressed = hit(mouseX, y);
             if (pressed < A::Fps) fpsMenu = false;
+            if (pressed != A::Decoder && pressed != A::DecoderPanel && pressed != A::HiSi &&
+                pressed != A::FFmpeg && pressed < A::FirstGpu) decoderMenu = false;
             if (message == WM_LBUTTONDBLCLK && pressed == A::None && frame &&
                 y > Layout::top && y < layout().h - Layout::bottom) {
                 toggleFull();
@@ -409,7 +492,7 @@ LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
             return 0;
         }
         case WM_CAPTURECHANGED: dragging = false; pressed = A::None; update(); return 0;
-        case WM_DESTROY: KillTimer(hwnd, 1); PostQuitMessage(0); return 0;
+        case WM_DESTROY: KillTimer(hwnd, 1); KillTimer(hwnd, 2); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hwnd, message, key, data);
 }

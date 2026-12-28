@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <windows.h>
@@ -64,7 +65,8 @@ uint32_t checksum(const hevc::Frame &f) {
 
 void verify(const hevc::Stream &stream, hevc::Options opt) {
     std::vector<uint32_t> reference(stream.size());
-    hevc::decode(stream, {1, 1, opt.backend}, [&](const hevc::Picture &picture) {
+    const auto referenceDecoder = opt.backend.gpu() ? hevc::Backend(hevc::Backend::FFmpeg) : opt.backend;
+    hevc::decode(stream, {1, 1, referenceDecoder}, [&](const hevc::Picture &picture) {
         reference[picture.number] = checksum(picture.frame);
         return true;
     });
@@ -84,11 +86,13 @@ unsigned number(const std::wstring &str, unsigned max) {
 } // namespace
 
 int wmain(int argc, wchar_t **argv) try {
+    SetConsoleOutputCP(CP_UTF8);
     std::filesystem::path path;
     hevc::Options opt;
     bool check = false;
     bool versionOnly = false;
     unsigned repeat = 1;
+    int adapter = -1;
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
         if (arg == L"-i" && i + 1 < argc) path = argv[++i];
@@ -98,7 +102,20 @@ int wmain(int argc, wchar_t **argv) try {
             const std::wstring name = argv[++i];
             if (name == L"hisi") opt.backend = hevc::Backend::HiSi;
             else if (name == L"ffmpeg") opt.backend = hevc::Backend::FFmpeg;
-            else throw std::runtime_error("Expected --decoder hisi or ffmpeg");
+            else if (name == L"gpu") opt.backend = hevc::Backend::D3D11;
+            else throw std::runtime_error("Expected --decoder hisi, ffmpeg or gpu");
+        }
+        else if (arg == L"--list-gpus") {
+            for (const auto &gpu : hevc::gpuAdapters())
+                std::printf("GPU %d: %s  HEVC Main=%s Main10=%s\n", gpu.index,
+                            std::filesystem::path(gpu.name).u8string().c_str(),
+                            gpu.main ? "yes" : "no", gpu.main10 ? "yes" : "no");
+            if (hevc::gpuAdapters().empty()) std::puts("No D3D11 video adapters available");
+            return 0;
+        }
+        else if (arg == L"--adapter" && i + 1 < argc) {
+            const std::wstring value(argv[++i]);
+            adapter = value == L"0" ? 0 : int(number(value, 65535));
         }
         else if (arg == L"--version") versionOnly = true;
         else if (arg == L"--repeat" && i + 1 < argc) repeat = number(argv[++i], 1000);
@@ -106,19 +123,34 @@ int wmain(int argc, wchar_t **argv) try {
         else throw std::runtime_error("Invalid arguments. Run decoder.exe for usage.");
     }
     if (path.empty() && !versionOnly) {
-        std::puts("decoder.exe -i input.h265 [--decoder hisi|ffmpeg] [--jobs N] [--threads N] [--repeat N] [--verify] [--version]");
+        std::puts("decoder.exe -i input.h265 [--decoder hisi|ffmpeg|gpu] [--adapter INDEX] [--jobs N] [--threads N] [--repeat N] [--verify] [--version] [--list-gpus]");
         return 2;
     }
     if (opt.backend == hevc::Backend::HiSi && opt.threads > 2)
         throw std::runtime_error("HiSi supports --threads 1 or 2");
     if (opt.jobs * opt.threads > 64) throw std::runtime_error("Too many threads");
-    SetConsoleOutputCP(CP_UTF8);
+    if (!opt.backend.gpu() && adapter >= 0) throw std::runtime_error("--adapter requires --decoder gpu");
+    std::optional<hevc::Stream> input;
+    const auto start = Clock::now();
+    if (!versionOnly) input.emplace(path);
+    const double read = elapsed(start);
+    if (opt.backend.gpu()) {
+        if (adapter < 0) {
+            for (const auto &gpu : hevc::gpuAdapters())
+                if (gpu.supports(input ? input->sequence().depth : 0)) { adapter = gpu.index; break; }
+            if (adapter < 0) {
+                std::fputs("No compatible HEVC GPU available\n", stderr);
+                return 77;
+            }
+        }
+        opt.backend.adapter = adapter;
+    }
     const auto version = hevc::backendVersion(opt.backend);
     std::printf("%s %s\n", hevc::backendName(opt.backend), version.c_str());
+    if (opt.backend.gpu())
+        std::printf("GPU %d: %s\n", adapter, std::filesystem::path(hevc::gpuAdapter(adapter)->name).u8string().c_str());
     if (versionOnly) return 0;
-    const auto start = Clock::now();
-    const hevc::Stream stream(path);
-    const double read = elapsed(start);
+    const auto &stream = *input;
     std::vector<double> times;
     hevc::Result result;
     for (unsigned i = 0; i < repeat; ++i) {

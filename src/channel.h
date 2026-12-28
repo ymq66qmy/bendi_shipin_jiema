@@ -45,7 +45,7 @@ public:
 };
 
 #ifdef WITH_FFMPEG
-std::unique_ptr<Channel> makeFFmpeg(const Sequence &s, unsigned threads, const Sink &sink);
+std::unique_ptr<Channel> makeFFmpeg(const Sequence &s, const Options &options, const Sink &sink);
 std::string ffmpegVersion();
 #endif
 } // namespace hevc

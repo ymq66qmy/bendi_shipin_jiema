@@ -89,7 +89,7 @@ public:
     bool take(std::unique_ptr<Surface> &current);
     DecodeSample lastSecond();
     void resetRate();
-    std::string error();
+    std::string error(bool *retryOnCpu = nullptr);
 
 private:
     void run();
@@ -107,6 +107,7 @@ private:
     std::deque<std::unique_ptr<Surface>> pending_;
     std::vector<std::unique_ptr<Surface>> spare_;
     std::string error_;
+    bool retryOnCpu_ = false;
     DecodeRate rate_;
     std::thread worker_;
 };

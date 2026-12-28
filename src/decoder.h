@@ -9,7 +9,27 @@
 
 namespace hevc {
 
-enum class Backend { HiSi, FFmpeg };
+struct Backend {
+    enum Mode { HiSi, FFmpeg, D3D11 };
+    Mode mode;
+    int adapter; // DXGI index, only for D3D11
+    constexpr Backend(Mode m = HiSi, int index = -1) : mode(m), adapter(index) {}
+    bool gpu() const { return mode == D3D11; }
+    bool operator==(Backend other) const { return mode == other.mode && adapter == other.adapter; }
+    bool operator!=(Backend other) const { return !(*this == other); }
+};
+
+struct GpuAdapter {
+    int index;
+    std::wstring id, name, vendor;
+    uint64_t luid;
+    bool main, main10;
+    bool supports(unsigned depth = 0) const {
+        return depth == 10 ? main10 : depth == 8 ? main : main || main10;
+    }
+};
+const std::vector<GpuAdapter> &gpuAdapters();
+const GpuAdapter *gpuAdapter(int index);
 const char *backendName(Backend backend);
 std::string backendVersion(Backend backend);
 

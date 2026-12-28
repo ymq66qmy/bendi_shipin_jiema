@@ -14,7 +14,8 @@ if(NOT EXISTS "${FFMPEG_ROOT}/include/libavcodec/avcodec.h")
     file(COPY "${CMAKE_BINARY_DIR}/ffmpeg/${package}/" DESTINATION "${FFMPEG_ROOT}")
 endif()
 
-target_sources(hevc PRIVATE src/ffmpeg_decoder.cpp)
+target_sources(hevc PRIVATE src/ffmpeg_decoder.cpp src/gpu.cpp)
+target_link_libraries(hevc PUBLIC d3d11 dxgi dxguid)
 target_compile_definitions(hevc PUBLIC WITH_FFMPEG=1)
 target_include_directories(hevc SYSTEM PRIVATE "${FFMPEG_ROOT}/include")
 # Load the optional backend only on demand. Isolate its binaries from HiSi.
