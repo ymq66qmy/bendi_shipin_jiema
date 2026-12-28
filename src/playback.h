@@ -39,6 +39,7 @@ struct DecodeSample {
 };
 
 struct Surface {
+    hevc::Codec codec = hevc::Codec::HEVC;
     int width{}, height{}, depth{};
     size_t index{}, total{}, bytes{};
     double fps{};

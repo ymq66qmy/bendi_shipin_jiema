@@ -92,6 +92,7 @@ int wmain(int argc, wchar_t **argv) try {
     hevc::Options opt;
     bool check = false;
     bool versionOnly = false;
+    bool explicitDecoder = false;
     unsigned repeat = 1;
     std::vector<int> adapters;
     for (int i = 1; i < argc; ++i) {
@@ -100,6 +101,7 @@ int wmain(int argc, wchar_t **argv) try {
         else if (arg == L"--jobs" && i + 1 < argc) opt.jobs = number(argv[++i], 20);
         else if (arg == L"--threads" && i + 1 < argc) opt.threads = number(argv[++i], 32);
         else if (arg == L"--decoder" && i + 1 < argc) {
+            explicitDecoder = true;
             const std::wstring name = argv[++i];
             if (name == L"hisi") opt.backend = hevc::Backend::HiSi;
             else if (name == L"ffmpeg") opt.backend = hevc::Backend::FFmpeg;
@@ -110,9 +112,9 @@ int wmain(int argc, wchar_t **argv) try {
         }
         else if (arg == L"--list-gpus") {
             for (const auto &gpu : hevc::gpuAdapters())
-                std::printf("GPU %d: %s  HEVC Main=%s Main10=%s\n", gpu.index,
+                std::printf("GPU %d: %s  HEVC Main=%s Main10=%s AVC=%s\n", gpu.index,
                             std::filesystem::path(gpu.name).u8string().c_str(),
-                            gpu.main ? "yes" : "no", gpu.main10 ? "yes" : "no");
+                            gpu.main ? "yes" : "no", gpu.main10 ? "yes" : "no", gpu.avc ? "yes" : "no");
             if (hevc::gpuAdapters().empty()) std::puts("No D3D11 video adapters available");
             return 0;
         }
@@ -129,20 +131,23 @@ int wmain(int argc, wchar_t **argv) try {
         std::puts("decoder.exe -i input.h265 [--decoder hisi|ffmpeg|ffmpeg-plain|gpu|hybrid] [--adapter INDEX]... [--jobs N] [--threads N] [--repeat N] [--verify] [--version] [--list-gpus]");
         return 2;
     }
-    if (opt.backend == hevc::Backend::HiSi && opt.threads > 2)
-        throw std::runtime_error("HiSi supports --threads 1 or 2");
     if (opt.jobs * opt.threads > 64) throw std::runtime_error("Too many threads");
     if (!opt.backend.gpu() && !adapters.empty()) throw std::runtime_error("--adapter requires --decoder gpu or hybrid");
     std::optional<hevc::Stream> input;
     const auto start = Clock::now();
     if (!versionOnly) input.emplace(path);
     const double read = elapsed(start);
+    if (input && input->sequence().codec == hevc::Codec::AVC && !explicitDecoder)
+        opt.backend = hevc::Backend::FFmpeg;
+    if (opt.backend == hevc::Backend::HiSi && opt.threads > 2)
+        throw std::runtime_error("HiSi supports --threads 1 or 2");
     if (opt.backend.gpu()) {
         if (adapters.empty()) {
             for (const auto &gpu : hevc::gpuAdapters())
-                if (gpu.supports(input ? input->sequence().depth : 0)) { adapters.push_back(gpu.index); break; }
+                if (input ? gpu.supports(input->sequence().depth, input->sequence().codec) : gpu.supports() || gpu.avc)
+                    { adapters.push_back(gpu.index); break; }
             if (adapters.empty()) {
-                std::fputs("No compatible HEVC GPU available\n", stderr);
+                std::fputs("No compatible GPU available for this video\n", stderr);
                 return 77;
             }
         }
@@ -155,6 +160,7 @@ int wmain(int argc, wchar_t **argv) try {
         std::printf("GPU %d: %s\n", adapter, std::filesystem::path(hevc::gpuAdapter(adapter)->name).u8string().c_str());
     if (versionOnly) return 0;
     const auto &stream = *input;
+    std::printf("codec=%s\n", stream.sequence().codec == hevc::Codec::AVC ? "H.264" : "H.265");
     std::vector<double> times;
     hevc::Result result;
     for (unsigned i = 0; i < repeat; ++i) {

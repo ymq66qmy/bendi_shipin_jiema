@@ -58,7 +58,7 @@ hevc::Backend PlayerSettings::decoder() const {
                     selected.adapters.push_back(found->index);
                 }
                 std::sort(selected.adapters.begin(), selected.adapters.end());
-                if (selected.supports()) return selected;
+                if (selected.supports() || selected.supports(0, hevc::Codec::AVC)) return selected;
             }
             return hevc::Backend::FFmpeg;
         } catch (const std::exception &) {
@@ -81,7 +81,7 @@ PlaybackFps PlayerSettings::frameRate() const {
 
 void PlayerSettings::saveDecoder(hevc::Backend backend) const {
     if (backend.gpu()) {
-        if (!backend.supports()) return;
+        if (!backend.supports() && !backend.supports(0, hevc::Codec::AVC)) return;
         for (size_t i = 0; i < backend.adapters.size(); ++i)
             write(adapterKey(i).c_str(), hevc::gpuAdapter(backend.adapters[i])->id.c_str());
         write(L"AdapterCount", std::to_wstring(backend.adapters.size()).c_str());

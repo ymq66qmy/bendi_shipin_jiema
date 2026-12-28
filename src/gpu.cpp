@@ -53,7 +53,8 @@ std::vector<GpuAdapter> enumerate() {
         devices.push_back({int(i), id, desc.Description, vendor,
             uint64_t(uint32_t(luid.HighPart)) << 32 | luid.LowPart,
             supports(video.Get(), D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, DXGI_FORMAT_NV12),
-            supports(video.Get(), D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, DXGI_FORMAT_P010)});
+            supports(video.Get(), D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, DXGI_FORMAT_P010),
+            supports(video.Get(), D3D11_DECODER_PROFILE_H264_VLD_NOFGT, DXGI_FORMAT_NV12)});
     }
     return devices;
 }

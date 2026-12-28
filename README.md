@@ -1,6 +1,8 @@
-# H.265 解码器与播放器
+# H.264 / H.265 解码器与播放器
 
-播放器首次启动和命令行测速默认使用仓库自带的海思 HiSi H.265 解码器，也可选择 FFmpeg CPU 软件解码或 GPU 硬件解码。支持 Windows x64 和 8/10 位 YUV 4:2:0。输入为 Annex B 格式的 H.265 / HEVC 裸码流。源文件会整体读入内存。MP4、MKV 等容器需先提取视频流。
+Windows x64 播放器按 Annex B 码流中的参数集自动识别 H.264 / AVC 和 H.265 / HEVC，支持 8/10 位 YUV 4:2:0。可以打开或拖入 `.h264`、`.avc`、`.264`、`.h265`、`.hevc`、`.265` 文件。源文件会整体读入内存。MP4、MKV 等容器需先提取视频流。
+
+海思 SDK 只支持 H.265。首选海思时打开 H.264，播放器会临时切换到 FFmpeg CPU，将海思选项置灰，按 D 也会跳过它。下次打开 H.265 会恢复海思。如果手动选择其他解码器，播放器会记住新选择。H.264 硬件解码需要显卡报告 D3D11 H.264 8 位支持，10 位 H.264 使用 FFmpeg CPU。纯海思构建只支持 H.265。
 
 [本机测速与历史版本比较](BENCHMARK.md)
 
@@ -28,9 +30,9 @@
 | 选项 | 运行位置 | 如何选择 |
 | --- | --- | --- |
 | 海思 H.265 | CPU | 默认海思 Windows SDK，多线程解码 |
-| FFmpeg HEVC | CPU | FFmpeg 根据处理器能力选择优化代码，Intel 和 AMD 共用此项 |
+| FFmpeg AVC / HEVC | CPU | FFmpeg 根据处理器能力选择优化代码，Intel 和 AMD 共用此项 |
 | FFmpeg 无加速 | CPU | 单路、单线程，关闭 FFmpeg 运行时选择的 SIMD 优化，供对比测试 |
-| FFmpeg GPU | 核显或独显的视频解码单元 | 按实际设备型号和 HEVC 8 / 10 位支持情况选择 |
+| FFmpeg GPU | 核显或独显的视频解码单元 | 按实际设备型号、编码和位深支持情况选择 |
 | CPU + GPU | FFmpeg CPU 自动优化与一块或多块 GPU | 分配独立画面组，按原始帧序播放 |
 | 多 GPU | 所选显卡各开一个 D3D11VA 会话 | 每块显卡独立解码领取的画面组 |
 
@@ -98,9 +100,10 @@ ctest --test-dir build-release --output-on-failure
 | 选项 | 用途 |
 | --- | --- |
 | `-i 路径` | 打开裸码流，支持中文路径 |
+| 省略 `--decoder` | H.264 自动使用 FFmpeg CPU，H.265 默认使用海思。对 H.264 显式指定 `--decoder hisi` 会报错 |
 | `--decoder hisi`、`--decoder ffmpeg`、`--decoder ffmpeg-plain`、`--decoder gpu` | 分别选择海思 CPU、FFmpeg CPU 自动优化、FFmpeg 无加速、FFmpeg D3D11VA |
 | `--decoder hybrid` | FFmpeg CPU + GPU，报告每轮 CPU、GPU 各自完成的帧数和整片耗时 |
-| `--list-gpus` | 显示适配器编号、型号及 HEVC Main / Main 10 支持情况 |
+| `--list-gpus` | 显示适配器编号、型号及 AVC、HEVC Main / Main 10 支持情况 |
 | `--adapter 0` | 在 gpu 或 hybrid 模式中指定设备编号。多卡可重复传入，如 `--adapter 0 --adapter 1`。省略时按位深自动选首个兼容设备。硬解失败时命令行返回非零 |
 | `--version` | 输出所选解码库的版本并退出 |
 | `--repeat 5` | 文件读入一次，解码五次，报告中位数 |

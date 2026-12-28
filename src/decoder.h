@@ -10,6 +10,8 @@
 
 namespace hevc {
 
+enum class Codec { HEVC, AVC };
+
 struct Backend {
     enum Mode { HiSi, FFmpeg, FFmpegPlain, D3D11, Hybrid };
     Mode mode;
@@ -19,7 +21,7 @@ struct Backend {
     bool gpu() const { return mode == D3D11 || mode == Hybrid; }
     bool combined() const { return mode == Hybrid || adapters.size() > 1; }
     size_t lanes() const { return adapters.size() + (mode != D3D11); }
-    bool supports(unsigned depth = 0) const;
+    bool supports(unsigned depth = 0, Codec codec = Codec::HEVC) const;
     bool operator==(const Backend &other) const { return mode == other.mode && adapters == other.adapters; }
     bool operator!=(const Backend &other) const { return !(*this == other); }
 };
@@ -28,18 +30,20 @@ struct GpuAdapter {
     int index;
     std::wstring id, name, vendor;
     uint64_t luid;
-    bool main, main10;
-    bool supports(unsigned depth = 0) const {
+    bool main, main10, avc = false;
+    bool supports(unsigned depth = 0, Codec codec = Codec::HEVC) const {
+        if (codec == Codec::AVC) return avc && (!depth || depth == 8);
         return depth == 10 ? main10 : depth == 8 ? main : main || main10;
     }
 };
 const std::vector<GpuAdapter> &gpuAdapters();
-const std::vector<Backend> &gpuChoices();
+const std::vector<Backend> &gpuChoices(Codec codec = Codec::HEVC);
 const GpuAdapter *gpuAdapter(int index);
 const char *backendName(Backend backend);
 std::string backendVersion(Backend backend);
 
 struct Sequence {
+    Codec codec = Codec::HEVC;
     unsigned width = 0, height = 0, depth = 0, references = 0;
     unsigned matrix = 2; // unspecified
     bool fullRange = false;
@@ -60,6 +64,7 @@ public:
     size_t length(size_t i) const { return offsets_[i + 1] - offsets_[i]; }
 
 private:
+    void indexAvc();
     Sequence sequence_;
     bool firstIsIdr_ = false;
     size_t bytes_;

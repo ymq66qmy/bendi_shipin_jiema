@@ -34,13 +34,14 @@ struct Box {
 struct Layout {
     int w, h;
     bool hybrid = false;
+    hevc::Codec codec = hevc::Codec::HEVC;
     static constexpr int top = 64, bottom = 116, side = 264;
     static constexpr int cpuTop = 96, gpuTop = cpuTop + 40 * int(std::size(cpuChoices)) + 42;
     int baseline() const { return h - 48; }
     int middle() const { return top + (h - top - bottom) / 2; }
     bool fitsInfo() const { return h >= 540 && w >= 805; }
     size_t gpuRows() const {
-        return std::min(hevc::gpuChoices().size(), size_t(std::max(1, (h - gpuTop - 20) / 54)));
+        return std::min(hevc::gpuChoices(codec).size(), size_t(std::max(1, (h - gpuTop - 20) / 54)));
     }
     int infoGap() const { return std::clamp((h - top - bottom - 118) / (hybrid ? 14 : 13), 18, 37); }
     Box bounds(Action a) const;
@@ -75,7 +76,8 @@ private:
     bool measuring = false, measureFailed = false;
     State state = State::Empty;
     PlayerSettings settings;
-    hevc::Backend backend = settings.decoder();
+    hevc::Backend preferred = settings.decoder();
+    hevc::Backend backend = preferred;
     PlaybackFps frameRate = settings.frameRate();
     bool fpsMenu = false;
     bool decoderMenu = false;
@@ -91,6 +93,7 @@ private:
     Clock::time_point next;
     std::wstring failure;
 
+    hevc::Codec codec() const { return frame ? frame->codec : hevc::Codec::HEVC; }
     double sourceFps() const { return frame ? frame->fps : 0; }
     double fps() const { return frameRate.effective(sourceFps()); }
     Clock::duration interval() const;

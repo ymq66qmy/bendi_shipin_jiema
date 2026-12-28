@@ -154,7 +154,11 @@ struct Canvas {
         }
         label(waiting ? L"正在读取视频…" : error.empty() ? L"拖放视频到这里" : error,
               {0, y - 4, l.w, 36}, 21, paper, StringAlignmentCenter, true);
+#ifdef WITH_FFMPEG
+        label(error.empty() ? L"自动识别 H.264 / H.265 裸码流" : L"请选择包含参数集和图像帧的 H.264 或 H.265 裸码流",
+#else
         label(error.empty() ? L"支持 H.265 裸码流  ·  .h265   .hevc   .265" : L"请选择包含完整参数集和图像帧的 H.265 裸码流",
+#endif
               {0, y + 30, l.w, 24}, 14, secondary, StringAlignmentCenter);
         if (!waiting) {
             Box b = l.bounds(A::Select);
@@ -183,7 +187,7 @@ struct Canvas {
         dot(l.w - 77, y + 14, 3, accent);
         label(status, {l.w - 70, y, 50, 28}, 13, accent, StringAlignmentFar);
         y += 35;
-        row(L"编码", L"H.265 / HEVC");
+        row(L"编码", f.codec == hevc::Codec::AVC ? L"H.264 / AVC" : L"H.265 / HEVC");
         row(L"分辨率", std::to_wstring(f.width) + L" × " + std::to_wstring(f.height));
         row(L"码流帧率", f.fps > 0 ? fpsText(f.fps) + L" 帧/s" : L"未知");
         row(L"播放帧率", fpsText(rate) + L" 帧/s");
@@ -238,22 +242,26 @@ struct Canvas {
         label(processor, {x + 123, 60, 231, 32}, 12, secondary, StringAlignmentFar);
         auto option = [&](A a, bool chosen, bool enabled) {
             const auto rect = l.bounds(a);
-            if (chosen || hot == a) box(rect, chosen ? active : border, 8);
+            if (enabled && (chosen || hot == a)) box(rect, chosen ? active : border, 8);
             const int cy = rect.y + rect.h / 2;
             dot(x + 26, cy, 7, chosen ? accent : dim);
             dot(x + 26, cy, 5, side);
             if (chosen) dot(x + 26, cy, 3, accent);
             return !enabled ? dim : chosen ? accent : paper;
         };
+        const bool avc = l.codec == hevc::Codec::AVC;
         for (const auto &choice : cpuChoices) {
             const auto area = l.bounds(choice.action);
-            const auto color = option(choice.action, selected == choice.backend, true);
-            label(choice.label, {x + 42, area.y, 174, area.h}, 14, color);
-            label(choice.detail, {x + 217, area.y, 132, area.h}, 12, secondary, StringAlignmentFar);
+            const bool enabled = !avc || choice.backend != hevc::Backend::HiSi;
+            const auto color = option(choice.action, selected == choice.backend, enabled);
+            const auto name = avc && choice.action == A::FFmpeg ? L"FFmpeg  AVC" : choice.label;
+            label(name, {x + 42, area.y, 174, area.h}, 14, color);
+            label(enabled ? choice.detail : L"不支持 H.264", {x + 217, area.y, 132, area.h}, 12,
+                  enabled ? secondary : Color(138, 148, 163), StringAlignmentFar);
         }
         box({x + 17, l.gpuTop - 37, b.w - 34, 1}, border);
         label(L"GPU 与混合加速", {x + 15, l.gpuTop - 34, 130, 32}, 14, paper, StringAlignmentNear, true);
-        const auto &gpus = hevc::gpuChoices();
+        const auto &gpus = hevc::gpuChoices(l.codec);
         const auto rows = l.gpuRows();
         label(gpus.size() > rows ? L"FFmpeg · D3D11VA  /  滚轮查看更多" : L"FFmpeg  ·  D3D11VA",
               {x + 135, l.gpuTop - 34, 219, 32}, 12, secondary, StringAlignmentFar);
@@ -262,15 +270,16 @@ struct Canvas {
         for (size_t i = 0; i < rows; ++i) {
             const auto &choice = gpus[offset + i];
             const auto &gpu = *hevc::gpuAdapter(choice.adapters.front());
-            const bool depthOk = choice.supports(frame ? frame->depth : 0);
+            const bool depthOk = choice.supports(frame ? frame->depth : 0, l.codec);
             const bool enabled = depthOk && (!frame || frame->groups >= choice.lanes());
             const auto a = gpuAction(i);
             const auto area = l.bounds(a);
             const auto ink = option(a, selected == choice, enabled);
             label(gpuLabel(choice) + (choice.adapters.size() == 1 ? L"   " + gpu.name : Text{}),
                   {x + 42, area.y + 2, 309, 24}, 14, ink, StringAlignmentNear, true);
-            const Text capability = !choice.supports() ? L"不支持 HEVC" :
+            const Text capability = !choice.supports(0, l.codec) ? (avc ? L"不支持 H.264" : L"不支持 HEVC") :
                 !depthOk ? L"不支持当前位深" : !enabled ? L"独立画面组不足" :
+                avc ? L"AVC  8 位" :
                 choice.supports(8) && choice.supports(10) ? L"HEVC  8 / 10 位" :
                 choice.supports(8) ? L"HEVC  8 位" : L"HEVC  10 位";
             const Text method = choice.combined() ? L"分组并行" : gpu.vendor;
@@ -370,7 +379,7 @@ void Player::paint(HDC output) {
         c.box({0, l.top - 1, l.w, 1}, border);
         c.box({25, 16, 32, 32}, accent, 9);
         c.play(41, 32, 10, dark);
-        c.label(L"HEVC 播放器", {66, 0, 124, l.top}, 17, paper, StringAlignmentNear, true);
+        c.label(L"视频播放器", {66, 0, 124, l.top}, 17, paper, StringAlignmentNear, true);
         int filenameEnd = l.bounds(A::Open).x - 14;
 #ifdef WITH_FFMPEG
         const auto pick = l.bounds(A::Decoder);

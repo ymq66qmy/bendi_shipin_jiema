@@ -25,7 +25,9 @@ Stream::Stream(const std::filesystem::path &path) {
     const auto length = file.tellg();
     if (length <= 0) throw runtime_error("Empty or unreadable input");
     bytes_ = static_cast<size_t>(length);
-    data_.reset(new uint8_t[bytes_]); // fread fills every byte, no preliminary zero fill
+    // Annex B parser lookahead (AV_INPUT_BUFFER_PADDING_SIZE).
+    data_.reset(new uint8_t[bytes_ + 64]);
+    std::memset(data_.get() + bytes_, 0, 64);
     if (!file.seekg(0).read(reinterpret_cast<char *>(data_.get()), length))
         throw runtime_error("Incomplete read");
 
@@ -41,6 +43,17 @@ Stream::Stream(const std::filesystem::path &path) {
         const auto *p = static_cast<const uint8_t *>(std::memchr(base + i, 1, bytes() - i - 3));
         if (!p) break;
         i = p - base;
+        // An H.264 SPS has nal_ref_idc != 0 and nal_unit_type 7. Detect
+        // parameter sets in the stream, independent of the file extension.
+        if (!p[-1] && !p[-2] && !sequence_.width && !parameter && offsets_.empty() &&
+            (p[1] & 0x9f) == 7 && (p[1] & 0x60)) {
+#ifdef WITH_FFMPEG
+            indexAvc();
+            return;
+#else
+            throw runtime_error("H.264 requires FFmpeg");
+#endif
+        }
         if (p[-1] || p[-2] || (p[1] & 128) || !(p[2] & 7)) continue;
         const size_t pos = i - (i >= 3 && !p[-3] ? 3 : 2);
         const unsigned type = p[1] >> 1;
@@ -121,7 +134,8 @@ const GpuAdapter *gpuAdapter(int index) {
     return nullptr;
 }
 
-bool Backend::supports(unsigned depth) const {
+bool Backend::supports(unsigned depth, Codec codec) const {
+    if (mode == HiSi) return codec == Codec::HEVC;
     if (!gpu()) return true;
     bool main = true, main10 = true;
     int previous = -1;
@@ -129,26 +143,26 @@ bool Backend::supports(unsigned depth) const {
         const auto *device = gpuAdapter(index);
         if (!device || index <= previous) return false;
         previous = index;
-        main &= device->main;
-        main10 &= device->main10;
+        main &= device->supports(8, codec);
+        main10 &= device->supports(10, codec);
     }
     return !adapters.empty() && (depth == 8 ? main : depth == 10 ? main10 : main || main10);
 }
 
-const std::vector<Backend> &gpuChoices() {
-    static const auto choices = [] {
+const std::vector<Backend> &gpuChoices(Codec codec) {
+    auto enumerate = [](Codec format) {
         std::vector<Backend> list;
         Backend all(Backend::D3D11);
         for (const auto &gpu : gpuAdapters()) {
             list.emplace_back(Backend::D3D11, gpu.index);
-            if (gpu.supports()) all.adapters.push_back(gpu.index);
+            if (gpu.supports(0, format)) all.adapters.push_back(gpu.index);
         }
         // Keep large workstations usable without building an exponential menu.
         // Explicit --adapter arguments can always select an arbitrary subset.
         const auto count = all.adapters.size();
         const size_t limit = count > 10 ? 2 : count;
         auto add = [&](Backend selection) {
-            if (!selection.supports()) return;
+            if (!selection.supports(0, format)) return;
             if (selection.adapters.size() > 1) list.push_back(selection);
             selection.mode = Backend::Hybrid;
             list.push_back(selection);
@@ -165,14 +179,17 @@ const std::vector<Backend> &gpuChoices() {
         for (size_t n = 1; n <= limit; ++n) combinations(combinations, 0, n);
         if (count > limit) add(all);
         return list;
-    }();
-    return choices;
+    };
+    static const auto hevc = enumerate(Codec::HEVC);
+    static const auto avc = enumerate(Codec::AVC);
+    return codec == Codec::AVC ? avc : hevc;
 }
 
 std::string backendVersion(Backend backend) {
     if (backend != Backend::HiSi) {
 #ifdef WITH_FFMPEG
-        if (backend.gpu() && !backend.supports()) throw runtime_error("No compatible HEVC adapter selection");
+        if (backend.gpu() && !backend.supports() && !backend.supports(0, Codec::AVC))
+            throw runtime_error("No compatible video adapter selection");
         return ffmpegVersion();
 #else
         throw runtime_error("FFmpeg disabled in this build");
@@ -276,12 +293,14 @@ Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start)
     const size_t firstGroup = size_t(first - groups.begin());
     const size_t remaining = groups.size() - firstGroup;
     const bool hybrid = opt.backend.mode == Backend::Hybrid;
+    if (opt.backend == Backend::HiSi && s.codec == Codec::AVC)
+        throw runtime_error("HiSi SDK only supports H.265. Select FFmpeg for H.264.");
     if (opt.backend == Backend::FFmpegPlain) {
         if (opt.jobs > 1 || opt.threads > 1)
             throw runtime_error("FFmpeg plain uses a single job and a single decoder thread");
         opt.jobs = opt.threads = 1;
     } else if (opt.backend.gpu()) {
-        if (!opt.backend.supports(s.depth)) throw runtime_error("Unsupported GPU selection or HEVC profile");
+        if (!opt.backend.supports(s.depth, s.codec)) throw runtime_error("Unsupported GPU selection or video profile");
         if (groups.size() < opt.backend.lanes()) throw runtime_error("Not enough independent IDR groups");
         if (opt.jobs > 1 || opt.threads > 1) throw runtime_error("GPU and hybrid parallelism is automatic");
         opt.jobs = opt.ordered || !hybrid ? unsigned(opt.backend.lanes()) : 0;

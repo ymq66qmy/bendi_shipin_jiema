@@ -184,19 +184,22 @@ void Playback::run() {
         active = generation_;
         const auto path = path_;
         const auto target = target_;
-        const auto backend = backend_;
+        auto backend = backend_;
         const bool measure = measure_;
         const bool reload = reopen_;
         reopen_ = false;
         lock.unlock();
         try {
-            if (reload || path != loaded || lastBackend != backend) measuredFps.reset();
-            lastBackend = backend;
             if (reload || !stream || path != loaded) {
+                measuredFps.reset();
                 stream.reset();
                 stream = std::make_unique<hevc::Stream>(path);
                 loaded = path;
             }
+            if (backend == hevc::Backend::HiSi && stream->sequence().codec == hevc::Codec::AVC)
+                backend = hevc::Backend::FFmpeg;
+            if (lastBackend != backend) measuredFps.reset();
+            lastBackend = backend;
             if (measure) {
                 try {
                     measuredFps = measureSecond(*stream, backend, generation_, active, gpuFrames);
@@ -237,6 +240,7 @@ void Playback::run() {
                     if (!frame) frame = std::make_unique<Surface>();
                     render(picture.frame, *frame);
                     frame->index = picture.number;
+                    frame->codec = stream->sequence().codec;
                     frame->backend = backend;
                     frame->version = label;
                     frame->total = stream->size();

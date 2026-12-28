@@ -1,4 +1,5 @@
 #include "channel.h"
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <shared_mutex>
@@ -57,6 +58,9 @@ struct Api {
     IMPORT(util, av_hwdevice_ctx_create);
     IMPORT(util, av_hwframe_transfer_data);
     IMPORT(codec, avcodec_find_decoder);
+    IMPORT(codec, av_parser_init);
+    IMPORT(codec, av_parser_parse2);
+    IMPORT(codec, av_parser_close);
     IMPORT(codec, avcodec_get_hw_config);
     IMPORT(codec, avcodec_alloc_context3);
     IMPORT(codec, avcodec_free_context);
@@ -117,7 +121,7 @@ void attachGpu(AVCodecContext *context, const AVCodec *codec, const GpuAdapter &
     const auto &av = api();
     for (int i = 0; ; ++i) {
         const auto *cfg = av.avcodec_get_hw_config(codec, i);
-        if (!cfg) throw std::runtime_error("FFmpeg HEVC D3D11VA unavailable");
+        if (!cfg) throw std::runtime_error("FFmpeg D3D11VA unavailable for this codec");
         if (cfg->device_type == AV_HWDEVICE_TYPE_D3D11VA && cfg->pix_fmt == AV_PIX_FMT_D3D11 &&
             (cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) break;
     }
@@ -222,8 +226,8 @@ public:
     FFmpeg(const Sequence &s, const Options &options, const Sink &sink)
         : Channel(s, sink, options.backend.gpu() ? options.backend.adapters.front() : -1),
           dispatch(options.backend) {
-        const AVCodec *codec = av.avcodec_find_decoder(AV_CODEC_ID_HEVC);
-        if (!codec) throw std::runtime_error("FFmpeg HEVC decoder unavailable");
+        const AVCodec *codec = av.avcodec_find_decoder(s.codec == Codec::AVC ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC);
+        if (!codec) throw std::runtime_error("FFmpeg video decoder unavailable");
         context.reset(av.avcodec_alloc_context3(codec));
         if (!context || !packet || !frame) throw std::bad_alloc();
         if (options.backend.gpu()) {
@@ -289,6 +293,66 @@ public:
     }
 };
 } // namespace
+
+void Stream::indexAvc() {
+    static_assert(AV_INPUT_BUFFER_PADDING_SIZE <= 64);
+    const auto &av = api();
+    const auto *codec = av.avcodec_find_decoder(AV_CODEC_ID_H264);
+    if (!codec) throw std::runtime_error("FFmpeg H.264 decoder unavailable");
+    std::unique_ptr<AVCodecContext, Free<AVCodecContext>> ctx(av.avcodec_alloc_context3(codec),
+                                                           {av.avcodec_free_context});
+    std::unique_ptr<AVCodecParserContext, decltype(av.av_parser_close)>
+        parser(av.av_parser_init(AV_CODEC_ID_H264), av.av_parser_close);
+    if (!ctx || !parser) throw std::runtime_error("Cannot start H.264 parser");
+    sequence_.codec = Codec::AVC;
+    size_t pos = 0, begin = 0;
+    while (true) {
+        uint8_t *packet = nullptr;
+        int size = 0;
+        const int bytes = int(std::min<size_t>(bytes_ - pos, INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE));
+        const int consumed = av.av_parser_parse2(parser.get(), ctx.get(), &packet, &size,
+            bytes ? data_.get() + pos : nullptr, bytes, AV_NOPTS_VALUE, AV_NOPTS_VALUE, pos);
+        check(consumed);
+        if (consumed > bytes || (!consumed && bytes && !size)) throw std::runtime_error("Invalid H.264 input");
+        pos += consumed;
+        if (!size) {
+            if (!bytes) break;
+            continue;
+        }
+        if (size_t(size) > bytes_ - begin || parser->width < 8 || parser->height < 8 ||
+            parser->width > 16384 || parser->height > 16384)
+            throw std::runtime_error("Invalid H.264 picture or missing SPS");
+        if (parser->format != AV_PIX_FMT_YUV420P && parser->format != AV_PIX_FMT_YUVJ420P &&
+            parser->format != AV_PIX_FMT_YUV420P10LE)
+            throw std::runtime_error("Expected 8/10 bit H.264 4:2:0");
+        sequence_.depth = std::max(sequence_.depth, parser->format == AV_PIX_FMT_YUV420P10LE ? 10u : 8u);
+        sequence_.width = std::max(sequence_.width, unsigned(parser->width));
+        sequence_.height = std::max(sequence_.height, unsigned(parser->height));
+        sequence_.references = std::max(sequence_.references, 8u);
+        const auto rate = ctx->framerate;
+        if (!sequence_.fps && rate.num > 0 && rate.den > 0 && av_q2d(rate) <= 1000)
+            sequence_.fps = av_q2d(rate);
+        // A key frame can be a recovery point. Require SPS, PPS and an
+        // actual IDR together before beginning a new independent channel.
+        unsigned headers = 0;
+        if (parser->key_frame == 1 || offsets_.empty()) {
+            for (int i = 2; i + 1 < size; ++i) {
+                if (packet[i] != 1 || packet[i - 1] || packet[i - 2]) continue;
+                const int type = packet[i + 1] & 31;
+                if (type == 7) headers |= 1;
+                if (type == 8) headers |= 2;
+                if (type == 5) { headers |= 4; break; }
+                if (type == 1) break;
+            }
+        }
+        if (offsets_.empty()) firstIsIdr_ = headers == 7;
+        if (offsets_.empty() || headers == 7) groups_.push_back(offsets_.size());
+        offsets_.push_back(begin);
+        begin += size;
+    }
+    if (begin != bytes_ || offsets_.empty()) throw std::runtime_error("Incomplete H.264 stream");
+    offsets_.push_back(bytes_);
+}
 
 std::unique_ptr<Channel> makeFFmpeg(const Sequence &s, const Options &options, const Sink &sink) {
     return std::make_unique<FFmpeg>(s, options, sink);

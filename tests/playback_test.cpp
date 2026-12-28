@@ -179,6 +179,23 @@ int wmain(int argc, wchar_t **argv) try {
     playback.request(root / "record.h265", 6, false, hevc::Backend::FFmpeg);
     read(6);
     require(frame->backend == hevc::Backend::FFmpeg && frame->cumulative.frames == 1, "Wrong FFmpeg IDR position");
+    // A short synthetic 60 fps test pattern with B frames and three IDRs.
+    const auto avc = root / "tests" / "avc-sample.264";
+    playback.request(avc, 0, true, hevc::Backend::HiSi);
+    for (size_t i = 0; i <= 17; ++i) read(i);
+    require(frame->codec == hevc::Codec::AVC && frame->backend == hevc::Backend::FFmpeg &&
+            frame->groups == 3 && frame->total == 24 && frame->fps == 60,
+            "Expected automatic AVC detection and FFmpeg selection");
+    const size_t avcBytes = size_t(frame->width) * frame->height * 4;
+    reference.assign(frame->pixels.get(), frame->pixels.get() + avcBytes);
+    playback.request(avc, 17, false, hevc::Backend::FFmpegPlain);
+    read(17);
+    require(frame->cumulative.frames == 2 && !std::memcmp(frame->pixels.get(), reference.data(), avcBytes),
+            "AVC seek or ordering failed");
+    playback.request(test, 0, true, hevc::Backend::HiSi);
+    read(0);
+    require(frame->codec == hevc::Codec::HEVC && frame->backend == hevc::Backend::HiSi,
+            "AVC fallback leaked into HEVC");
 #endif
     return 0;
 } catch (const std::exception &e) {

@@ -62,11 +62,11 @@ Layout Player::layout() const {
     RECT r{};
     GetClientRect(hwnd, &r);
     return {int(std::round(r.right / dpi)), int(std::round(r.bottom / dpi)),
-            frame && frame->backend.mode == hevc::Backend::Hybrid};
+            frame && frame->backend.mode == hevc::Backend::Hybrid, codec()};
 }
 
 bool Player::available(const hevc::Backend &choice) const {
-    return choice.supports(frame ? frame->depth : 0) && (!frame || frame->groups >= choice.lanes());
+    return choice.supports(frame ? frame->depth : 0, codec()) && (!frame || frame->groups >= choice.lanes());
 }
 
 A Player::hit(int x, int y) const {
@@ -75,10 +75,10 @@ A Player::hit(int x, int y) const {
     if (l.bounds(A::Decoder).contains(x, y)) return A::Decoder;
     if (decoderMenu && l.bounds(A::DecoderPanel).contains(x, y)) {
         for (const auto &choice : cpuChoices)
-            if (l.bounds(choice.action).contains(x, y)) return choice.action;
+            if (l.bounds(choice.action).contains(x, y)) return available(choice.backend) ? choice.action : A::DecoderPanel;
         for (size_t i = 0; i < l.gpuRows(); ++i) {
             if (!l.bounds(gpuAction(i)).contains(x, y)) continue;
-            if (available(hevc::gpuChoices()[gpuOffset + i])) return gpuAction(i);
+            if (available(hevc::gpuChoices(codec())[gpuOffset + i])) return gpuAction(i);
         }
         return A::DecoderPanel;
     }
@@ -109,7 +109,7 @@ size_t Player::position(int x) const {
 }
 
 void Player::title() const {
-    std::wstring caption = L"HEVC 播放器";
+    std::wstring caption = L"视频播放器";
     if (!path.empty()) caption = path.filename().wstring() + L"  —  " + caption;
     SetWindowTextW(hwnd, caption.c_str());
 }
@@ -125,6 +125,8 @@ void Player::requestFrame(bool reopen, bool measure) {
 void Player::open(const std::filesystem::path &file) {
     if (file.empty()) return;
     path = file;
+    backend = preferred;
+    gpuOffset = 0;
     state = S::Playing;
     fpsMenu = false;
     decoderMenu = false;
@@ -140,9 +142,11 @@ void Player::open(const std::filesystem::path &file) {
 }
 
 void Player::switchDecoder(hevc::Backend selected) {
+    if (!available(selected)) return;
     decoderMenu = false;
     update();
     if (backend == selected) {
+        preferred = backend;
         settings.saveDecoder(backend);
         return;
     }
@@ -154,7 +158,7 @@ void Player::switchDecoder(hevc::Backend selected) {
                     L"解码器不可用", MB_OK | MB_ICONWARNING);
         return;
     }
-    backend = selected;
+    preferred = backend = selected;
     notice.clear();
     settings.saveDecoder(backend);
     if (!path.empty()) {
@@ -171,11 +175,11 @@ void Player::cycleDecoder() {
     for (size_t i = 1; i < std::size(cpuChoices); ++i)
         if (backend == cpuChoices[i - 1].backend) return switchDecoder(cpuChoices[i].backend);
     bool nextChoice = !backend.gpu();
-    for (const auto &choice : hevc::gpuChoices()) {
+    for (const auto &choice : hevc::gpuChoices(codec())) {
         if (nextChoice && available(choice)) return switchDecoder(choice);
         if (backend == choice) nextChoice = true;
     }
-    switchDecoder(hevc::Backend::HiSi);
+    switchDecoder(available(hevc::Backend::HiSi) ? hevc::Backend::HiSi : hevc::Backend::FFmpeg);
 }
 
 void Player::showNotice(const wchar_t *text) {
@@ -189,10 +193,14 @@ void Player::choose() {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
+#ifdef WITH_FFMPEG
+    ofn.lpstrFilter = L"H.264 / H.265 裸码流\0*.h264;*.avc;*.264;*.h265;*.hevc;*.265\0所有文件\0*.*\0";
+#else
     ofn.lpstrFilter = L"H.265 / HEVC 视频\0*.h265;*.hevc;*.265\0所有文件\0*.*\0";
+#endif
     ofn.lpstrFile = file;
     ofn.nMaxFile = std::size(file);
-    ofn.lpstrTitle = L"打开 H.265 视频";
+    ofn.lpstrTitle = L"打开视频";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
     if (GetOpenFileNameW(&ofn)) open(file);
 }
@@ -250,6 +258,7 @@ void Player::tick() {
     }
     bool changed = false;
     do {
+        const auto previousCodec = codec();
         if (!playback.take(frame)) {
             bool retryOnCpu = false;
             if (const auto error = playback.error(&retryOnCpu); !error.empty()) {
@@ -270,6 +279,14 @@ void Player::tick() {
                 update();
             }
             break;
+        }
+        if (previousCodec != codec()) {
+            decoderMenu = false;
+            gpuOffset = 0;
+        }
+        if (frame->backend != backend) {
+            backend = frame->backend;
+            showNotice(L"海思库只支持 H.265，本次 H.264 使用 FFmpeg");
         }
         changed = true;
         if (measuring) {
@@ -309,7 +326,7 @@ void Player::invoke(A a) {
         decoderMenu = !decoderMenu;
         gpuOffset = 0;
         if (decoderMenu && backend.gpu()) {
-            const auto &gpus = hevc::gpuChoices();
+            const auto &gpus = hevc::gpuChoices(codec());
             const auto rows = layout().gpuRows();
             for (size_t i = rows; i < gpus.size(); ++i)
                 if (gpus[i] == backend) gpuOffset = i + 1 - rows;
@@ -319,7 +336,7 @@ void Player::invoke(A a) {
     }
     if (a >= A::FirstGpu) {
         const auto i = gpuOffset + gpuRow(a);
-        const auto &gpus = hevc::gpuChoices();
+        const auto &gpus = hevc::gpuChoices(codec());
         if (i < gpus.size() && available(gpus[i])) switchDecoder(gpus[i]);
         return;
     }
@@ -453,7 +470,7 @@ LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
             break;
         case WM_MOUSEWHEEL:
             if (decoderMenu) {
-                const auto end = hevc::gpuChoices().size() - layout().gpuRows();
+                const auto end = hevc::gpuChoices(codec()).size() - layout().gpuRows();
                 if (GET_WHEEL_DELTA_WPARAM(key) < 0) gpuOffset = std::min(end, gpuOffset + 1);
                 else if (gpuOffset) --gpuOffset;
                 pressed = A::None;
@@ -527,7 +544,7 @@ static int run(HINSTANCE instance, int show) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
     const int w = std::min(int(area.right - area.left), MulDiv(1160, GetDpiForSystem(), 96));
     const int h = std::min(int(area.bottom - area.top), MulDiv(758, GetDpiForSystem(), 96));
-    HWND hwnd = CreateWindowW(wc.lpszClassName, L"HEVC 播放器", WS_OVERLAPPEDWINDOW,
+    HWND hwnd = CreateWindowW(wc.lpszClassName, L"视频播放器", WS_OVERLAPPEDWINDOW,
         (area.left + area.right - w) / 2, (area.top + area.bottom - h) / 2,
         w, h, nullptr, nullptr, instance, nullptr);
     if (!hwnd) return 1;
