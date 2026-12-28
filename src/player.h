@@ -3,8 +3,30 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 
-enum class Action { None, Open, Select, HiSi, FFmpeg, Info, Timeline, Stop, Back, Play, Forward, Slower, Rate, Faster, Full };
+struct PlaybackFps {
+    static constexpr double fallback = 25;
+    static constexpr std::array<double, 12> presets{
+        10, 15, 20, 24000.0 / 1001, 24, 25, 30000.0 / 1001, 30, 50, 60000.0 / 1001, 60, 120
+    };
+    double fixed = fallback;
+    bool followSource = false;
+
+    double effective(double source) const {
+        if (!followSource) return fixed;
+        return source > 0 ? source : fallback;
+    }
+    void step(bool up) {
+        followSource = false;
+        fixed = std::clamp(up ? std::floor(fixed) + 1 : std::ceil(fixed) - 1, 1.0, 240.0);
+    }
+};
+
+enum class Action { None, Open, Select, HiSi, FFmpeg, Info, Timeline, Stop, Back, Play, Forward,
+                    Slower, Rate, Faster, Full, Fps, FpsPanel, FixedFps, SourceFps, FpsDown, FpsUp,
+                    FirstPreset, LastPreset = FirstPreset + PlaybackFps::presets.size() - 1 };
+constexpr Action presetAction(size_t i) { return Action(int(Action::FirstPreset) + i); }
 enum class State { Empty, Playing, Paused, Stopped, Ended, Failed };
 
 struct Box {
@@ -49,6 +71,8 @@ private:
     std::unique_ptr<Surface> frame;
     State state = State::Empty;
     hevc::Backend backend = hevc::Backend::HiSi;
+    PlaybackFps frameRate;
+    bool fpsMenu = false;
     double dpi = 1;
     int rate = 3;
     bool info = true, full = false, dragging = false, waiting = false;
@@ -59,7 +83,10 @@ private:
     Clock::time_point next;
     std::wstring failure;
 
-    double fps() const { return frame && frame->fps > 0 ? frame->fps : 25.0; }
+    double sourceFps() const { return frame ? frame->fps : 0; }
+    double fps() const { return frameRate.effective(sourceFps()); }
+    Clock::duration interval() const;
+    void selectFps(Action action);
     Layout layout() const;
     Action hit(int x, int y) const;
     size_t position(int x) const;

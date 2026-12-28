@@ -13,7 +13,18 @@ using S = State;
 
 Box Layout::bounds(A a) const {
     const int c = w / 2, y = baseline();
+    const int left = std::min(226, c - 282), topY = y - 284;
+    if (a >= A::FirstPreset && a <= A::LastPreset) {
+        const int i = int(a) - int(A::FirstPreset);
+        return {left + 13 + (i % 4) * 68, topY + 88 + (i / 4) * 36, 62, 30};
+    }
     switch (a) {
+        case A::Fps:       return {left, y - 18, 142, 36};
+        case A::FpsPanel:  return {left, topY, 292, 254};
+        case A::FixedFps:  return {left + 8, topY + 40, 276, 40};
+        case A::FpsDown:   return {left + 139, topY + 44, 32, 32};
+        case A::FpsUp:     return {left + 248, topY + 44, 32, 32};
+        case A::SourceFps: return {left + 8, topY + 206, 276, 40};
         case A::HiSi:     return {w - 426, 15, 66, 34};
         case A::FFmpeg:   return {w - 360, 15, 86, 34};
         case A::Open:     return {w - 256, 14, 112, 36};
@@ -50,6 +61,14 @@ Layout Player::layout() const {
 
 A Player::hit(int x, int y) const {
     auto l = layout();
+    if (l.bounds(A::Fps).contains(x, y)) return A::Fps;
+    if (fpsMenu && l.bounds(A::FpsPanel).contains(x, y)) {
+        for (A a : {A::FpsDown, A::FpsUp, A::FixedFps, A::SourceFps})
+            if (l.bounds(a).contains(x, y)) return a;
+        for (size_t i = 0; i < PlaybackFps::presets.size(); ++i)
+            if (l.bounds(presetAction(i)).contains(x, y)) return presetAction(i);
+        return A::FpsPanel;
+    }
 #ifdef WITH_FFMPEG
     for (A a : {A::HiSi, A::FFmpeg})
         if (l.bounds(a).contains(x, y)) return a;
@@ -79,6 +98,7 @@ void Player::open(const std::filesystem::path &file) {
     if (file.empty()) return;
     path = file;
     state = S::Playing;
+    fpsMenu = false;
     waiting = true;
     target = 0;
     dragging = false;
@@ -134,6 +154,28 @@ void Player::seek(size_t index) {
     update();
 }
 
+Player::Clock::duration Player::interval() const {
+    return std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(1.0 / (fps() * rates[rate])));
+}
+
+void Player::selectFps(A a) {
+    const double previous = fps();
+    if (a == A::Fps) {
+        fpsMenu = !fpsMenu;
+    } else if (a == A::FpsUp || a == A::FpsDown) {
+        frameRate.step(a == A::FpsUp);
+    } else if (a != A::FpsPanel) {
+        frameRate.followSource = a == A::SourceFps;
+        if (a >= A::FirstPreset && a <= A::LastPreset)
+            frameRate.fixed = PlaybackFps::presets[int(a) - int(A::FirstPreset)];
+        fpsMenu = false;
+    }
+    // Change the presentation clock without restarting the decoder or seeking.
+    if (fps() != previous && state == S::Playing) next = Clock::now() + interval();
+    update();
+}
+
 void Player::tick() {
     if (dragging || (!waiting && state != S::Playing)) return;
     const auto now = Clock::now();
@@ -162,8 +204,7 @@ void Player::tick() {
         if (waiting || now - next > std::chrono::milliseconds(150)) next = now;
         waiting = false;
         target = frame->index;
-        const auto interval = std::chrono::duration<double>(1.0 / (fps() * rates[rate]));
-        next += std::chrono::duration_cast<Clock::duration>(interval);
+        next += interval();
     } while (state == S::Playing && next <= now && frame->index + 1 < frame->total);
     if (changed) update();
 }
@@ -188,6 +229,7 @@ void Player::toggleFull() {
 }
 
 void Player::invoke(A a) {
+    if (a >= A::Fps && a <= A::LastPreset) return selectFps(a);
     if (a == A::HiSi) return switchDecoder(hevc::Backend::HiSi);
     if (a == A::FFmpeg) return switchDecoder(hevc::Backend::FFmpeg);
     if (a == A::Open || a == A::Select) return choose();
@@ -230,6 +272,11 @@ LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
         }
         case WM_PRINTCLIENT: paint(reinterpret_cast<HDC>(key)); return 0;
         case WM_SIZE: update(); return 0;
+        case WM_KILLFOCUS:
+            fpsMenu = false;
+            hover = A::None;
+            update();
+            return 0;
         case WM_GETMINMAXINFO: {
             auto &pt = reinterpret_cast<MINMAXINFO *>(data)->ptMinTrackSize;
             pt = {LONG(820 * dpi), LONG(596 * dpi)};
@@ -250,6 +297,21 @@ LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
             return 0;
         }
         case WM_KEYDOWN:
+            if (key == 'R') {
+                if (!(data & (1L << 30))) invoke(A::Fps);
+                return 0;
+            }
+            if (fpsMenu) {
+                switch (key) {
+                    case VK_UP:    invoke(A::FixedFps); return 0;
+                    case VK_DOWN:  invoke(A::SourceFps); return 0;
+                    case VK_LEFT:  invoke(A::FpsDown); return 0;
+                    case VK_RIGHT: invoke(A::FpsUp); return 0;
+                    case VK_RETURN: case VK_ESCAPE: invoke(A::Fps); return 0;
+                }
+                fpsMenu = false;
+                update();
+            }
             switch (key) {
                 case 'O': if (GetKeyState(VK_CONTROL) < 0) choose(); break;
                 case VK_SPACE: if (!(data & (1L << 30))) invoke(A::Play); break;
@@ -294,6 +356,7 @@ LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
             mouseX = int(std::lround(GET_X_LPARAM(data) / dpi));
             const int y = int(std::lround(GET_Y_LPARAM(data) / dpi));
             pressed = hit(mouseX, y);
+            if (pressed < A::Fps) fpsMenu = false;
             if (message == WM_LBUTTONDBLCLK && pressed == A::None && frame &&
                 y > Layout::top && y < layout().h - Layout::bottom) {
                 toggleFull();

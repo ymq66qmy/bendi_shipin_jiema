@@ -1,4 +1,4 @@
-#include "playback.h"
+#include "player.h"
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -15,6 +15,23 @@ int wmain(int argc, wchar_t **argv) try {
     const std::filesystem::path root(argv[1]);
     const auto test = root / "test.h265";
     const auto bunny = root / "bigbuckbunny_480x272.h265";
+    PlaybackFps fps;
+    constexpr double ntsc = 30000.0 / 1001;
+    require(fps.effective(ntsc) == 25 && fps.effective(0) == 25, "Expected fixed 25 fps at startup");
+    fps.fixed = 50;
+    require(fps.effective(ntsc) == 50, "Source replaced fixed frame rate");
+    fps.followSource = true;
+    require(fps.effective(ntsc) == ntsc && fps.effective(0) == 25, "Wrong automatic frame rate");
+    fps.step(false);
+    require(fps.effective(ntsc) == 49, "Lost manual frame rate when leaving automatic mode");
+    fps.fixed = ntsc;
+    fps.step(true);
+    require(fps.fixed == 30, "Preset did not step to next integer");
+    for (int i = 0; i < 300; ++i) fps.step(false);
+    require(fps.fixed == 1, "Frame rate below minimum");
+    for (int i = 0; i < 300; ++i) fps.step(true);
+    require(fps.fixed == 240, "Frame rate above maximum");
+    fps.followSource = true;
     Playback playback(HWND_MESSAGE);
     std::unique_ptr<Surface> frame;
     auto read = [&](size_t index) {
@@ -37,6 +54,7 @@ int wmain(int argc, wchar_t **argv) try {
     playback.request(test, 44);
     read(44);
     require(frame->total == 1648 && frame->width == 1280 && frame->height == 720, "Wrong metadata");
+    require(frame->fps == 0 && fps.effective(frame->fps) == 25, "Unexpected timing for test.h265");
     require(!std::memcmp(frame->pixels.get(), reference.data(), bytes), "Incorrect seek picture");
     require(frame->backend == hevc::Backend::HiSi && !frame->version.empty(), "HiSi must be default");
 #ifdef WITH_FFMPEG
@@ -44,6 +62,7 @@ int wmain(int argc, wchar_t **argv) try {
     playback.request(test, 44, false, hevc::Backend::FFmpeg);
     read(44);
     require(frame->backend == hevc::Backend::FFmpeg && !frame->version.empty(), "FFmpeg switch failed");
+    require(frame->fps == 0 && fps.effective(frame->fps) == 25, "Decoder switch changed missing timing");
     reference.assign(frame->pixels.get(), frame->pixels.get() + bytes);
     playback.request(test, 0, false, hevc::Backend::FFmpeg);
     for (size_t i = 0; i <= 44; ++i) read(i);
@@ -67,6 +86,7 @@ int wmain(int argc, wchar_t **argv) try {
     playback.request(root / "record.h265", 0);
     read(0);
     require(frame->total == 199 && frame->width == 1920 && frame->fps == 25, "Recovery failed");
+    require(fps.effective(frame->fps) == frame->fps, "Ignored VUI frame rate");
     for (size_t i = 1; i <= 6; ++i) read(i);
     const size_t recordBytes = size_t(frame->width) * frame->height * 4;
     reference.assign(frame->pixels.get(), frame->pixels.get() + recordBytes);

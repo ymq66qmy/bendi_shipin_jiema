@@ -45,10 +45,12 @@ Stream::Stream(const std::filesystem::path &path) {
         if (parameter) {
             if (pos <= parameter) throw runtime_error("Empty HEVC parameter set");
             if (kind == 32) {
-                vpsFps = vpsRate(base + parameter, pos - parameter);
+                const auto rate = vpsRate(base + parameter, pos - parameter);
+                if (!vpsFps) vpsFps = rate;
             } else {
                 const auto s = parseSps(base + parameter, pos - parameter);
                 if (!sequence_.width) sequence_ = s;
+                if (!sequence_.fps) sequence_.fps = s.fps;
                 sequence_.width = std::max(sequence_.width, s.width);
                 sequence_.height = std::max(sequence_.height, s.height);
                 sequence_.depth = std::max(sequence_.depth, s.depth);
@@ -75,6 +77,8 @@ Stream::Stream(const std::filesystem::path &path) {
     }
     if (offsets_.empty()) throw runtime_error("No HEVC picture start (check VPS/SPS/PPS and input format)");
     if (!sequence_.width) throw runtime_error("Missing HEVC SPS");
+    // Prefer explicit VUI/VPS timing. HiSi may report 60000/1001 even
+    // when the VPS has no timing, including on streams with 25 fps VUI.
     if (!sequence_.fps) sequence_.fps = vpsFps;
     offsets_.push_back(bytes());
 }

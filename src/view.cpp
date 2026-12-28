@@ -20,6 +20,13 @@ Text decimal(double value, int precision = 2) {
     return buffer;
 }
 
+Text fpsText(double fps) {
+    auto s = decimal(fps, 3);
+    while (s.back() == L'0') s.pop_back();
+    if (s.back() == L'.') s.pop_back();
+    return s;
+}
+
 Text clockText(double seconds) {
     int n = int(seconds);
     wchar_t buffer[48];
@@ -134,7 +141,7 @@ struct Canvas {
         box({x, l.top, l.side, h}, side);
         box({x, l.top, 1, h}, border);
         int y = l.top + 15;
-        int gap = std::clamp((h - 118) / 10, 24, 37);
+        int gap = std::clamp((h - 118) / 11, 21, 37);
         auto row = [&](const Text &name, const Text &value, Color ink = paper) {
             label(name, {x + 18, y, 95, gap}, 13, secondary);
             label(value, {x + 102, y, l.side - 122, gap}, 14, ink, StringAlignmentFar, false, true);
@@ -148,7 +155,8 @@ struct Canvas {
         y += 35;
         row(L"编码", L"H.265 / HEVC");
         row(L"分辨率", std::to_wstring(f.width) + L" × " + std::to_wstring(f.height));
-        row(f.fps > 0 ? L"帧率" : L"帧率（估算）", decimal(rate) + L" fps");
+        row(L"码流帧率", f.fps > 0 ? fpsText(f.fps) + L" fps" : L"未知");
+        row(L"播放帧率", fpsText(rate) + L" fps");
         row(L"像素格式", f.format + L"  ·  " + std::to_wstring(f.depth) + L" bit");
         row(L"文件大小", decimal(f.bytes / 1048576.0) + L" MiB");
         row(L"当前帧", std::to_wstring(f.index + 1) + L" / " + std::to_wstring(f.total));
@@ -161,6 +169,47 @@ struct Canvas {
         row(L"已解码", std::to_wstring(f.decoded));
         row(L"解码用时", decimal(f.decodeMs, 1) + L" ms");
         row(L"解码速度", decimal(1000.0 * f.decoded / std::max(0.001, f.decodeMs), 1) + L" fps", accent);
+    }
+
+    void fpsPicker(const Layout &l, const PlaybackFps &setting, double source, A hot) {
+        const Box panelBox = l.bounds(A::FpsPanel);
+        const int x = panelBox.x, y = panelBox.y;
+        box({x - 3, y - 2, panelBox.w + 6, panelBox.h + 8}, Color(60, 0, 0, 0), 15);
+        box(panelBox, Color(65, 77, 93), 13);
+        box({x + 1, y + 1, panelBox.w - 2, panelBox.h - 2}, side, 12);
+        label(L"播放帧率", {x + 14, y + 4, 130, 34}, 15, paper, StringAlignmentNear, true);
+        label(L"fps", {x + 210, y + 4, 64, 34}, 14, secondary, StringAlignmentFar, false, true);
+        for (A a : {A::FixedFps, A::SourceFps}) {
+            const bool fixed = a == A::FixedFps;
+            const bool selected = fixed != setting.followSource;
+            const Box b = l.bounds(a);
+            if (hot == a || selected) box(b, hot == a ? border : active, 8);
+            const auto ink = selected ? accent : paper;
+            dot(b.x + 16, b.y + 20, 7, selected ? accent : dim);
+            dot(b.x + 16, b.y + 20, 5, side);
+            if (selected) dot(b.x + 16, b.y + 20, 3, accent);
+            label(fixed ? L"固定帧率" : L"码流帧率", {b.x + 30, b.y, 100, b.h}, 14, ink);
+            if (fixed) {
+                label(fpsText(setting.fixed), {x + 171, b.y, 77, b.h}, 15, ink, StringAlignmentCenter, true, true);
+            } else {
+                label(source > 0 ? fpsText(source) + L" fps" : L"未知，默认 25 fps",
+                      {b.x + 122, b.y, 142, b.h}, 13, selected ? accent : secondary, StringAlignmentFar);
+            }
+        }
+        for (A a : {A::FpsDown, A::FpsUp}) {
+            const auto b = l.bounds(a);
+            if (hot == a) box(b, Color(57, 71, 87), 7);
+            line(b.x + 11, b.y + 16, b.x + 21, b.y + 16, paper);
+            if (a == A::FpsUp) line(b.x + 16, b.y + 11, b.x + 16, b.y + 21, paper);
+        }
+        for (size_t i = 0; i < setting.presets.size(); ++i) {
+            const auto a = presetAction(i);
+            const Box b = l.bounds(a);
+            const bool selected = !setting.followSource && setting.fixed == setting.presets[i];
+            box(b, selected ? accent : hot == a ? Color(58, 70, 87) : border, 7);
+            label(fpsText(setting.presets[i]), b, 14, selected ? dark : paper, StringAlignmentCenter, selected, true);
+        }
+        box({x + 14, y + 199, panelBox.w - 28, 1}, border);
     }
 };
 } // namespace
@@ -254,10 +303,27 @@ void Player::paint(HDC output) {
         const double duration = frame ? frame->total / fps() : 0;
         const auto current = clockText(state == S::Ended && !dragging ? duration : pos / fps());
         const auto titleColor = frame ? paper : dim;
-        c.label(current, {24, cy - 16, 76, 32}, 16, titleColor, StringAlignmentNear, true, true);
-        const int timeX = current.size() > 5 ? 103 : 82;
-        c.label(L"/   " + clockText(duration), {timeX, cy - 16, 105, 32}, 15, frame ? secondary : dim,
-                StringAlignmentNear, false, true);
+        const auto total = clockText(duration);
+        const Box selector = l.bounds(A::Fps);
+        const bool longTime = total.size() > 5;
+        const bool stacked = selector.x < (longTime ? 206 : 148);
+        c.label(current, {24, cy - (stacked ? 23 : 16), 90, stacked ? 22 : 32}, 16,
+                titleColor, StringAlignmentNear, true, true);
+        const int timeX = stacked ? 24 : current.size() > 5 ? 106 : 82;
+        c.label(stacked ? total : L"/   " + total, {timeX, cy - (stacked ? 1 : 16), 105, stacked ? 22 : 32},
+                15, frame ? secondary : dim, StringAlignmentNear, false, true);
+        if (!longTime && selector.x >= 220)
+            c.label(L"播放帧率", {selector.x - 77, cy - 16, 68, 32}, 13, secondary, StringAlignmentFar);
+        c.box(selector, fpsMenu ? active : hot(A::Fps) ? border : Color(32, 39, 51), 9);
+        const int arrow = selector.x + selector.w - 17;
+        const int dir = fpsMenu ? 1 : -1;
+        c.line(arrow - 4, cy - 2 * dir, arrow, cy + 2 * dir, secondary, 1.6f);
+        c.line(arrow, cy + 2 * dir, arrow + 4, cy - 2 * dir, secondary, 1.6f);
+        c.label(frameRate.followSource ? L"自动" : L"固定", {selector.x + 9, selector.y, 37, selector.h},
+                13, frameRate.followSource ? accent : secondary, StringAlignmentCenter);
+        const auto selectedFps = fpsText(fps());
+        c.label(selectedFps + L" fps", {selector.x + 41, selector.y, 78, selector.h},
+                selectedFps.size() > 5 ? 12 : 14, paper, StringAlignmentCenter, true, true);
         if (frame && (dragging || hot(A::Timeline))) {
             const int tip = std::clamp(mouseX - 44, 5, l.w - 93);
             c.box({tip, barY - 43, 88, 29}, border, 7);
@@ -305,6 +371,11 @@ void Player::paint(HDC output) {
         SetBrushOrgEx(dc, 0, 0, nullptr);
         StretchDIBits(dc, (int(vw * dpi) - w) / 2, int(l.top * dpi) + (int(vh * dpi) - h) / 2, w, h,
                       0, 0, frame->width, frame->height, frame->pixels.get(), &bi, DIB_RGB_COLORS, SRCCOPY);
+    }
+    // The picker opens upward over both the timeline and the video surface.
+    if (fpsMenu) {
+        Canvas c(dc, dpi);
+        c.fpsPicker(l, frameRate, sourceFps(), pressed != A::None ? pressed : hover);
     }
     BitBlt(output, 0, 0, width, height, dc, 0, 0, SRCCOPY);
 }
