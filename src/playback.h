@@ -1,6 +1,7 @@
 #pragma once
 
 #include "network.h"
+#include "display.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -13,46 +14,6 @@
 #include <thread>
 #include <vector>
 #include <windows.h>
-
-// Time in the calling thread can exclude work performed asynchronously.
-// Keep the raw operands together so the UI can distinguish this estimate
-// from an unthrottled wall-clock measurement.
-struct DecodeSample {
-    using Duration = std::chrono::steady_clock::duration;
-    size_t frames{};
-    Duration work{};
-
-    void add(Duration duration) {
-        ++frames;
-        work += duration;
-    }
-    double milliseconds() const {
-        return std::chrono::duration<double, std::milli>(work).count();
-    }
-    std::optional<double> estimatedFps() const {
-        if (work.count() <= 0) return std::nullopt;
-        return frames / std::chrono::duration<double>(work).count();
-    }
-    bool operator!=(const DecodeSample &other) const {
-        return frames != other.frames || work != other.work;
-    }
-};
-
-struct Surface {
-    hevc::Codec codec = hevc::Codec::HEVC;
-    int width{}, height{}, depth{};
-    size_t index{}, total{}, bytes{};
-    double fps{};
-    DecodeSample cumulative;
-    std::optional<size_t> measuredFps;
-    size_t measuredGpuFrames = 0;
-    size_t groups = 0;
-    hevc::Backend backend = hevc::Backend::HiSi;
-    std::wstring version;
-    std::wstring format;
-    std::unique_ptr<unsigned char[]> pixels;
-    size_t capacity{};
-};
 
 struct LiveStatus {
     net::Status input;
@@ -92,11 +53,13 @@ public:
 class Playback {
 public:
     static constexpr UINT ready = WM_APP + 1;
-    explicit Playback(HWND window);
+    explicit Playback(HWND window, const ImageOutput &output = bgraOutput());
+    const ImageOutput &display() const { return output_; }
     ~Playback();
     void request(const std::filesystem::path &path, size_t target, bool reopen = false,
                  hevc::Backend backend = hevc::Backend::HiSi, bool measure = false);
-    void listen(const net::Endpoint &local, hevc::Backend backend = hevc::Backend::HiSi);
+    void listen(const net::Endpoint &local, hevc::Backend backend = hevc::Backend::HiSi,
+                net::ProtocolFactory protocol = net::defaultProtocol);
     void stop();
     LiveStatus liveStatus();
     bool take(std::unique_ptr<Surface> &current);
@@ -109,6 +72,8 @@ private:
     void run();
 
     HWND window_;
+    const ImageOutput &output_;
+    net::ProtocolFactory protocol_;
     std::mutex mutex_;
     std::condition_variable changed_;
     std::filesystem::path path_;

@@ -10,7 +10,10 @@
 
 namespace hevc {
 
-enum class Codec { HEVC, AVC };
+enum class Codec { HEVC, AVC, AV1 };
+inline const char *codecName(Codec codec) {
+    return codec == Codec::AV1 ? "AV1" : codec == Codec::AVC ? "H.264" : "H.265";
+}
 
 struct Backend {
     enum Mode { HiSi, FFmpeg, FFmpegPlain, D3D11, Hybrid };
@@ -26,12 +29,17 @@ struct Backend {
     bool operator!=(const Backend &other) const { return !(*this == other); }
 };
 
+inline unsigned playbackThreads(const Backend &backend) {
+    return backend == Backend::HiSi ? 2 : backend == Backend::FFmpeg ? 3 : 1;
+}
+
 struct GpuAdapter {
     int index;
     std::wstring id, name, vendor;
     uint64_t luid;
-    bool main, main10, avc = false;
+    bool main, main10, avc = false, av1 = false, av1_10 = false;
     bool supports(unsigned depth = 0, Codec codec = Codec::HEVC) const {
+        if (codec == Codec::AV1) return depth == 10 ? av1_10 : depth == 8 ? av1 : av1 || av1_10;
         if (codec == Codec::AVC) return avc && (!depth || depth == 8);
         return depth == 10 ? main10 : depth == 8 ? main : main || main10;
     }
@@ -48,9 +56,10 @@ struct Sequence {
     unsigned matrix = 2; // unspecified
     bool fullRange = false;
     double fps = 0;
+    bool filmGrain = false; // AV1 sequence may require film grain synthesis
 };
 
-// Each entry contains one complete access unit, including any prefix headers.
+// One H.26x access unit or AV1 temporal unit per entry. IVF headers are stripped.
 class Stream {
 public:
     explicit Stream(const std::filesystem::path &path);
@@ -60,15 +69,16 @@ public:
     size_t restart(size_t frame, Backend backend = Backend::HiSi) const;
     const std::vector<size_t> &groups(Backend backend = Backend::HiSi) const;
     const Sequence &sequence() const { return sequence_; }
-    bool repeatable() const { return firstIsIdr_; }
+    bool repeatable() const { return firstIndependent_; }
     const uint8_t *data(size_t i) const { return data_.get() + offsets_[i]; }
     size_t length(size_t i) const { return offsets_[i + 1] - offsets_[i]; }
 
 private:
     void index();
     void indexAvc();
+    void indexAv1();
     Sequence sequence_;
-    bool firstIsIdr_ = false;
+    bool firstIndependent_ = false;
     size_t bytes_;
     std::unique_ptr<uint8_t[]> data_;
     std::vector<size_t> offsets_;

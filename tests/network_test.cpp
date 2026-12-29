@@ -1,5 +1,7 @@
 #include <winsock2.h>
 #include "playback.h"
+#include "sender.h"
+#include "protocol.h"
 #include <cstdio>
 #include <cstring>
 #include <future>

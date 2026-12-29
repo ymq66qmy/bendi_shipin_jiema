@@ -1,4 +1,5 @@
 #include "channel.h"
+#include "av1_units.h"
 #include <algorithm>
 #include <cstring>
 #include <mutex>
@@ -58,6 +59,7 @@ struct Api {
     IMPORT(util, av_hwdevice_ctx_create);
     IMPORT(util, av_hwframe_transfer_data);
     IMPORT(codec, avcodec_find_decoder);
+    IMPORT(codec, avcodec_find_decoder_by_name);
     IMPORT(codec, av_parser_init);
     IMPORT(codec, av_parser_parse2);
     IMPORT(codec, av_parser_close);
@@ -230,7 +232,15 @@ public:
     FFmpeg(const Sequence &s, const Options &options, const Sink &sink)
         : Channel(s, sink, options.backend.gpu() ? options.backend.adapters.front() : -1),
           dispatch(options.backend) {
-        const AVCodec *codec = av.avcodec_find_decoder(s.codec == Codec::AVC ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC);
+        if (options.backend.gpu() && s.filmGrain)
+            throw std::runtime_error("AV1 film grain requires CPU for pixel-accurate playback");
+        // The default AV1 decoder is often dav1d. D3D11VA requires the native
+        // av1 wrapper; never silently label software frames as hardware output.
+        const AVCodec *codec = s.codec == Codec::AV1
+            ? av.avcodec_find_decoder_by_name(options.backend.gpu() ? "av1" : "libdav1d")
+            : av.avcodec_find_decoder(s.codec == Codec::AVC ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC);
+        if (!codec && s.codec == Codec::AV1 && !options.backend.gpu())
+            codec = av.avcodec_find_decoder_by_name("libaom-av1");
         if (!codec) throw std::runtime_error("FFmpeg video decoder unavailable");
         context.reset(av.avcodec_alloc_context3(codec));
         if (!context || !packet || !frame) throw std::bad_alloc();
@@ -320,6 +330,54 @@ public:
 };
 } // namespace
 
+void Stream::indexAv1() {
+    const auto &av = api();
+    const auto *codec = av.avcodec_find_decoder(AV_CODEC_ID_AV1);
+    if (!codec) throw std::runtime_error("FFmpeg AV1 decoder unavailable");
+    std::unique_ptr<AVCodecContext, Free<AVCodecContext>> ctx(av.avcodec_alloc_context3(codec),
+                                                           {av.avcodec_free_context});
+    std::unique_ptr<AVCodecParserContext, decltype(av.av_parser_close)>
+        parser(av.av_parser_init(AV_CODEC_ID_AV1), av.av_parser_close);
+    if (!ctx || !parser) throw std::runtime_error("Cannot start AV1 parser");
+    parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+    sequence_.codec = Codec::AV1;
+    sequence_.references = 8;
+    size_t used = 0;
+    sequence_.fps = av1::index(data_.get(), bytes_, [&](size_t offset, size_t bytes, bool key, bool filmGrain) {
+        sequence_.filmGrain |= filmGrain;
+        if (bytes > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) throw std::runtime_error("Oversize AV1 input");
+        if (offsets_.empty() && !key) throw std::runtime_error("AV1 requires a sequence header and key frame");
+        // Read dimensions/bit depth from the compressed stream, not the file
+        // extension, IVF hints or network flags. No pre-decode pass is needed.
+        if (key) {
+            uint8_t *out = nullptr;
+            int n = 0;
+            int consumed = av.av_parser_parse2(parser.get(), ctx.get(), &out, &n,
+                data_.get() + offset, int(bytes), AV_NOPTS_VALUE, AV_NOPTS_VALUE, offset);
+            if (consumed != int(bytes) || n != int(bytes) || parser->key_frame != 1 ||
+                parser->width < 8 || parser->height < 8 || parser->width > 16384 || parser->height > 16384)
+                throw std::runtime_error("Invalid AV1 key frame");
+            if (parser->format != AV_PIX_FMT_YUV420P && parser->format != AV_PIX_FMT_YUV420P10LE)
+                throw std::runtime_error("Expected 8/10 bit AV1 4:2:0");
+            const unsigned depth = parser->format == AV_PIX_FMT_YUV420P10LE ? 10 : 8;
+            if (sequence_.depth && sequence_.depth != depth)
+                throw std::runtime_error("Mixed AV1 bit depths in file");
+            sequence_.depth = depth;
+            sequence_.width = std::max(sequence_.width, unsigned(parser->width));
+            sequence_.height = std::max(sequence_.height, unsigned(parser->height));
+            groups_.push_back(offsets_.size());
+        }
+        offsets_.push_back(used);
+        if (used != offset) std::memmove(data_.get() + used, data_.get() + offset, bytes);
+        used += bytes;
+        return true;
+    });
+    firstIndependent_ = true;
+    bytes_ = used;
+    std::memset(data_.get() + used, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    offsets_.push_back(used);
+}
+
 void Stream::indexAvc() {
     static_assert(AV_INPUT_BUFFER_PADDING_SIZE <= 64);
     const auto &av = api();
@@ -371,7 +429,7 @@ void Stream::indexAvc() {
                 if (type == 1) break;
             }
         }
-        if (offsets_.empty()) firstIsIdr_ = headers == 7;
+        if (offsets_.empty()) firstIndependent_ = headers == 7;
         if (offsets_.empty() || headers == 7) groups_.push_back(offsets_.size());
         offsets_.push_back(begin);
         begin += size;

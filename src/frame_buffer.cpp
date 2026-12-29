@@ -1,4 +1,4 @@
-#include "network.h"
+#include "frame_buffer.h"
 #include <algorithm>
 
 namespace net {
@@ -13,6 +13,10 @@ size_t FrameBuffer::clear() {
 }
 
 size_t FrameBuffer::push(Unit unit, Clock::time_point now) {
+    if (unit.data.empty() || unit.data.size() > byteLimit) {
+        needKey_ = true;
+        return 1;
+    }
     if (needKey_ && !unit.independent) return 1;
     needKey_ = false;
     size_t dropped = 0;

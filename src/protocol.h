@@ -1,6 +1,6 @@
 #pragma once
 
-#include <chrono>
+#include "video_frame.h"
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -9,7 +9,7 @@
 
 namespace net {
 
-// HVS1 and HVS2 carry one Annex B access unit per frame. TCP uses one record,
+// HVS1 and HVS2 carry one encoded access unit per frame. TCP uses one record,
 // UDP uses fixed-size fragments (apart from the last fragment).
 constexpr size_t headerSize = 20, extendedSize = 32, tailSize = 4, fragmentSize = 1400;
 constexpr uint32_t maxFrame = 8u << 20;
@@ -19,15 +19,6 @@ struct Header {
     uint32_t number, bytes, offset, flags;
     uint32_t session = 0, periodUs = 0, crc = 0;
     size_t size() const { return session ? extendedSize : headerSize; }
-};
-
-struct Unit {
-    uint32_t number;
-    bool independent;
-    std::vector<uint8_t> data;
-    uint32_t periodUs = 0;
-    uint64_t connection = 0; // local generation, independent of sender's sequence numbers
-    std::chrono::steady_clock::time_point arrived{};
 };
 
 uint32_t checksum(const uint8_t *data, size_t size);

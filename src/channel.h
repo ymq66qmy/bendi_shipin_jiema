@@ -55,6 +55,10 @@ public:
 std::unique_ptr<Channel> makeChannel(const Sequence &s, const Options &options, const Sink &sink,
                                      unsigned channel = 0);
 
+std::unique_ptr<Channel> makeHiSi(const Sequence &s, const Options &options, const Sink &sink,
+                                   unsigned channel);
+std::string hisiVersion();
+
 #ifdef WITH_FFMPEG
 std::unique_ptr<Channel> makeFFmpeg(const Sequence &s, const Options &options, const Sink &sink);
 std::string ffmpegVersion();

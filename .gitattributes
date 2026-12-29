@@ -1,5 +1,7 @@
 *.h265 binary
 *.264 binary
+*.obu binary
+*.ivf binary
 *.dll binary
 *.lib binary
 Windows/ffmpeg/LICENSE.txt -text

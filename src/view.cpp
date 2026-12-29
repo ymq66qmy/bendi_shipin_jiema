@@ -35,12 +35,12 @@ Text reception(const LiveStatus &live) {
     if (!in.connected) return in.interrupted ? L"连接中断，等待重连" : live.ended ?
         L"本次推流结束，等待下一路" : L"正在排空解码器";
     if (in.stalled) return L"数据停顿，等待恢复";
-    if (in.waitingAfterDrop) return L"缓存已满，等待下一个 IDR";
+    if (in.waitingAfterDrop) return L"缓存已满，等待独立关键帧";
     if (live.waitingForKey) {
         if (live.lastError.find("requires FFmpeg") != std::string::npos ||
             live.lastError.find("FFmpeg runtime") != std::string::npos)
             return L"请检查 FFmpeg 运行库或切换码流";
-        return live.lastError.empty() ? L"等待独立关键帧" : L"解码出错，等待下一个 IDR";
+        return live.lastError.empty() ? L"等待独立关键帧" : L"解码出错，等待独立关键帧";
     }
     return L"正在接收";
 }
@@ -173,7 +173,7 @@ struct Canvas {
         label(waiting ? L"正在读取视频…" : error.empty() ? L"拖放视频到这里" : error,
               {0, y - 4, l.w, 36}, 21, paper, StringAlignmentCenter, true);
 #ifdef WITH_FFMPEG
-        label(error.empty() ? L"自动识别 H.264 / H.265 裸码流" : L"请选择包含参数集和图像帧的 H.264 或 H.265 裸码流",
+        label(error.empty() ? L"自动识别 H.264 / H.265 / AV1" : L"请选择 H.264 / H.265 裸码流或 AV1 IVF / OBU",
 #else
         label(error.empty() ? L"支持 H.265 裸码流  ·  .h265   .hevc   .265" : L"请选择包含完整参数集和图像帧的 H.265 裸码流",
 #endif
@@ -207,7 +207,7 @@ struct Canvas {
         dot(l.w - 77, y + 14, 3, accent);
         label(status, {l.w - 70, y, 50, 28}, 13, accent, StringAlignmentFar);
         y += 35;
-        row(L"编码", f.codec == hevc::Codec::AVC ? L"H.264 / AVC" : L"H.265 / HEVC");
+        row(L"编码", f.codec == hevc::Codec::AV1 ? L"AV1" : f.codec == hevc::Codec::AVC ? L"H.264 / AVC" : L"H.265 / HEVC");
         row(L"分辨率", std::to_wstring(f.width) + L" × " + std::to_wstring(f.height));
         row(L"码流帧率", f.fps > 0 ? fpsText(f.fps) + L" 帧/s" : L"未知");
         if (live) row(L"上秒解码", std::to_wstring(lastSecond.frames) + L" 帧");
@@ -310,13 +310,15 @@ struct Canvas {
             return !enabled ? dim : chosen ? accent : paper;
         };
         const bool avc = l.codec == hevc::Codec::AVC;
+        const bool av1 = l.codec == hevc::Codec::AV1;
+        const Text format = av1 ? L"AV1" : avc ? L"AVC" : L"HEVC";
         for (const auto &choice : cpuChoices) {
             const auto area = l.bounds(choice.action);
-            const bool enabled = !avc || choice.backend != hevc::Backend::HiSi;
+            const bool enabled = l.codec == hevc::Codec::HEVC || choice.backend != hevc::Backend::HiSi;
             const auto color = option(choice.action, selected == choice.backend, enabled);
-            const auto name = avc && choice.action == A::FFmpeg ? L"FFmpeg  AVC" : choice.label;
+            const Text name = choice.action == A::FFmpeg ? L"FFmpeg  " + format : Text(choice.label);
             label(name, {x + 42, area.y, 174, area.h}, 14, color);
-            label(enabled ? choice.detail : L"不支持 H.264", {x + 217, area.y, 132, area.h}, 12,
+            label(enabled ? Text(choice.detail) : L"不支持 " + format, {x + 217, area.y, 132, area.h}, 12,
                   enabled ? secondary : Color(138, 148, 163), StringAlignmentFar);
         }
         box({x + 17, l.gpuTop - 37, b.w - 34, 1}, border);
@@ -331,17 +333,17 @@ struct Canvas {
             const auto &choice = gpus[offset + i];
             const auto &gpu = *hevc::gpuAdapter(choice.adapters.front());
             const bool depthOk = choice.supports(frame ? frame->depth : 0, l.codec);
-            const bool enabled = depthOk && (!frame || frame->groups >= choice.lanes());
+            const bool enabled = depthOk && (!frame || (!frame->filmGrain && frame->groups >= choice.lanes()));
             const auto a = gpuAction(i);
             const auto area = l.bounds(a);
             const auto ink = option(a, selected == choice, enabled);
             label(gpuLabel(choice) + (choice.adapters.size() == 1 ? L"   " + gpu.name : Text{}),
                   {x + 42, area.y + 2, 309, 24}, 14, ink, StringAlignmentNear, true);
-            const Text capability = !choice.supports(0, l.codec) ? (avc ? L"不支持 H.264" : L"不支持 HEVC") :
-                !depthOk ? L"不支持当前位深" : !enabled ? L"独立画面组不足" :
-                avc ? L"AVC  8 位" :
-                choice.supports(8) && choice.supports(10) ? L"HEVC  8 / 10 位" :
-                choice.supports(8) ? L"HEVC  8 位" : L"HEVC  10 位";
+            const Text capability = !choice.supports(0, l.codec) ? L"不支持 " + format :
+                !depthOk ? L"不支持当前位深" : frame && frame->filmGrain ? L"胶片颗粒使用 CPU" :
+                !enabled ? L"独立画面组不足" :
+                format + (choice.supports(8, l.codec) && choice.supports(10, l.codec) ? L"  8 / 10 位" :
+                          choice.supports(8, l.codec) ? L"  8 位" : L"  10 位");
             const Text method = choice.combined() ? L"分组并行" : gpu.vendor;
             label(method + L"   ·   " + capability,
                   {x + 42, area.y + 25, 309, 22}, 12, enabled ? secondary : Color(255, 161, 126));
@@ -431,7 +433,7 @@ void Player::paint(HDC output) {
             const Text hint = !failure.empty() ? failure : live.input.connections || !live.input.port ? reception(live) :
                 endpoint.udp ? L"等待 UDP 视频数据…" : L"等待 TCP 推流端连接…";
             c.label(hint, {20, y, l.w - 40, 32}, 17, paper, StringAlignmentCenter);
-            c.label(failure.empty() ? L"使用 stream_send 发送 HVS1 / HVS2 格式的码流" : L"点击“网口采集”重新设置",
+            c.label(failure.empty() ? L"请在发送端选择相同的传输协议和端口" : L"点击“网口采集”重新设置",
                     {0, y + 40, l.w, 24}, 14, secondary, StringAlignmentCenter);
         } else if (!frame) c.splash(l, waiting, failure, hot(A::Select));
         if (showInfo) {
@@ -577,16 +579,8 @@ void Player::paint(HDC output) {
     if (frame && vh > 0 && vw > 0) {
         const double scale = std::min(double(vw) / frame->width, double(vh) / frame->height);
         const int w = int(frame->width * scale * dpi), h = int(frame->height * scale * dpi);
-        BITMAPINFO bi{};
-        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bi.bmiHeader.biWidth = frame->width;
-        bi.bmiHeader.biHeight = -frame->height;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        SetStretchBltMode(dc, HALFTONE);
-        SetBrushOrgEx(dc, 0, 0, nullptr);
-        StretchDIBits(dc, (int(vw * dpi) - w) / 2, int(l.top * dpi) + (int(vh * dpi) - h) / 2, w, h,
-                      0, 0, frame->width, frame->height, frame->pixels.get(), &bi, DIB_RGB_COLORS, SRCCOPY);
+        playback.display().present(dc, *frame, (int(vw * dpi) - w) / 2,
+                                   int(l.top * dpi) + (int(vh * dpi) - h) / 2, w, h);
     }
     if (!notice.empty()) {
         Canvas c(dc, dpi);

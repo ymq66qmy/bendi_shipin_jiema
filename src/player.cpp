@@ -68,6 +68,7 @@ Layout Player::layout() const {
 }
 
 bool Player::available(const hevc::Backend &choice) const {
+    if (frame && frame->filmGrain && choice.gpu()) return false;
     return choice.supports(frame ? frame->depth : 0, codec()) && (!frame || frame->groups >= choice.lanes());
 }
 
@@ -204,7 +205,7 @@ void Player::choose() {
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
 #ifdef WITH_FFMPEG
-    ofn.lpstrFilter = L"H.264 / H.265 裸码流\0*.h264;*.avc;*.264;*.h265;*.hevc;*.265\0所有文件\0*.*\0";
+    ofn.lpstrFilter = L"H.264 / H.265 / AV1\0*.h264;*.avc;*.264;*.h265;*.hevc;*.265;*.ivf;*.obu;*.av1\0AV1 (IVF / OBU)\0*.ivf;*.obu;*.av1\0所有文件\0*.*\0";
 #else
     ofn.lpstrFilter = L"H.265 / HEVC 视频\0*.h265;*.hevc;*.265\0所有文件\0*.*\0";
 #endif
@@ -394,7 +395,9 @@ void Player::tick() {
         }
         if (frame->backend != backend) {
             backend = frame->backend;
-            showNotice(L"海思库只支持 H.265，本次 H.264 使用 FFmpeg");
+            showNotice(frame->filmGrain ? L"AV1 胶片颗粒使用 FFmpeg CPU 解码" :
+                       frame->codec == hevc::Codec::AV1 ? L"本次 AV1 使用 FFmpeg CPU 解码" :
+                       L"海思库只支持 H.265，本次 H.264 使用 FFmpeg");
         }
         changed = true;
         if (measuring) {

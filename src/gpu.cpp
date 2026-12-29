@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <initguid.h>
 #include <d3d11.h>
+#include <dxva.h>
 #include <wrl/client.h>
 #include <cwchar>
 
@@ -54,7 +55,9 @@ std::vector<GpuAdapter> enumerate() {
             uint64_t(uint32_t(luid.HighPart)) << 32 | luid.LowPart,
             supports(video.Get(), D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, DXGI_FORMAT_NV12),
             supports(video.Get(), D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10, DXGI_FORMAT_P010),
-            supports(video.Get(), D3D11_DECODER_PROFILE_H264_VLD_NOFGT, DXGI_FORMAT_NV12)});
+            supports(video.Get(), D3D11_DECODER_PROFILE_H264_VLD_NOFGT, DXGI_FORMAT_NV12),
+            supports(video.Get(), DXVA_ModeAV1_VLD_Profile0, DXGI_FORMAT_NV12),
+            supports(video.Get(), DXVA_ModeAV1_VLD_Profile0, DXGI_FORMAT_P010)});
     }
     return devices;
 }

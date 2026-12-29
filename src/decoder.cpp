@@ -1,128 +1,17 @@
 #include "channel.h"
-#include "sequence.h"
 
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <cstring>
-#include <cstdlib>
-#include <cstdio>
-#include <fstream>
 #include <future>
 #include <memory>
 #include <stdexcept>
 #include <thread>
 
-#include "ss_h265dec_api.h"
-
 namespace hevc {
 using std::runtime_error;
-
-Stream::Stream(const std::filesystem::path &path) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file) throw runtime_error("Cannot open input file");
-    const auto length = file.tellg();
-    if (length <= 0) throw runtime_error("Empty or unreadable input");
-    bytes_ = static_cast<size_t>(length);
-    // Annex B parser lookahead (AV_INPUT_BUFFER_PADDING_SIZE).
-    data_.reset(new uint8_t[bytes_ + 64]);
-    std::memset(data_.get() + bytes_, 0, 64);
-    if (!file.seekg(0).read(reinterpret_cast<char *>(data_.get()), length))
-        throw runtime_error("Incomplete read");
-    index();
-}
-
-Stream::Stream(const uint8_t *data, size_t bytes) : bytes_(bytes) {
-    if (!data || !bytes || bytes > SIZE_MAX - 64) throw runtime_error("Invalid input buffer");
-    data_.reset(new uint8_t[bytes + 64]);
-    std::memcpy(data_.get(), data, bytes);
-    std::memset(data_.get() + bytes, 0, 64);
-    index();
-}
-
-void Stream::index() {
-    // Annex B: 00 00 [00] 01, two-byte NAL header, first_slice_segment_in_pic_flag.
-    // Prefix SEI and repeated parameter sets belong to the following picture.
-    const auto *base = data_.get();
-    size_t begin = 0, parameter = 0;
-    unsigned kind = 0;
-    double vpsFps = 0;
-    bool haveSlice = false;
-    unsigned headers = 0;
-    for (size_t i = 2; i + 3 < bytes(); ++i) {
-        const auto *p = static_cast<const uint8_t *>(std::memchr(base + i, 1, bytes() - i - 3));
-        if (!p) break;
-        i = p - base;
-        // An H.264 SPS has nal_ref_idc != 0 and nal_unit_type 7. Detect
-        // parameter sets in the stream, independent of the file extension.
-        if (!p[-1] && !p[-2] && !sequence_.width && !parameter && offsets_.empty() &&
-            (p[1] & 0x9f) == 7 && (p[1] & 0x60)) {
-#ifdef WITH_FFMPEG
-            indexAvc();
-            return;
-#else
-            throw runtime_error("H.264 requires FFmpeg");
-#endif
-        }
-        if (p[-1] || p[-2] || (p[1] & 128) || !(p[2] & 7)) continue;
-        const size_t pos = i - (i >= 3 && !p[-3] ? 3 : 2);
-        const unsigned type = p[1] >> 1;
-        if (parameter) {
-            if (pos <= parameter) throw runtime_error("Empty HEVC parameter set");
-            if (kind == 32) {
-                const auto rate = vpsRate(base + parameter, pos - parameter);
-                if (!vpsFps) vpsFps = rate;
-            } else {
-                const auto s = parseSps(base + parameter, pos - parameter);
-                if (!sequence_.width) sequence_ = s;
-                if (!sequence_.fps) sequence_.fps = s.fps;
-                sequence_.width = std::max(sequence_.width, s.width);
-                sequence_.height = std::max(sequence_.height, s.height);
-                sequence_.depth = std::max(sequence_.depth, s.depth);
-                sequence_.references = std::max(sequence_.references, s.references);
-            }
-        }
-        kind = type;
-        parameter = type == 32 || type == 33 ? i + 3 : 0;
-        const bool first = type < 32 && (p[3] & 128);
-        const bool prefix = (type >= 32 && type <= 35) || type == 39;
-        if (haveSlice && (first || prefix)) {
-            begin = pos;
-            headers = 0;
-            haveSlice = false;
-        }
-        if (type >= 32 && type <= 34) headers |= 1u << (type - 32);
-        if (!first) continue;
-        // Only IDR pictures with their own VPS/SPS/PPS can start a fresh decoder.
-        // CRA and dependent slices must stay with the preceding group.
-        const bool independent = (type == 19 || type == 20) && headers == 7;
-        if (offsets_.empty()) firstIsIdr_ = independent;
-        if (offsets_.empty() || independent)
-            groups_.push_back(offsets_.size());
-        offsets_.push_back(begin);
-        haveSlice = true;
-    }
-    if (offsets_.empty()) throw runtime_error("No HEVC picture start (check VPS/SPS/PPS and input format)");
-    if (!sequence_.width) throw runtime_error("Missing HEVC SPS");
-    // Prefer explicit VUI/VPS timing. HiSi may report 60000/1001 even
-    // when the VPS has no timing, including on streams with 25 fps VUI.
-    if (!sequence_.fps) sequence_.fps = vpsFps;
-    offsets_.push_back(bytes());
-}
-
-const std::vector<size_t> &Stream::groups(Backend backend) const {
-    // On all-intra input (record.h265) this SDK produces different pixels
-    // after a channel restart even with identical VPS/SPS/PPS. Keep one
-    // continuous history for both batch decoding and frame-accurate seeks.
-    static const std::vector<size_t> continuous{0};
-    return backend == Backend::HiSi && groups_.size() == size() ? continuous : groups_;
-}
-
-size_t Stream::restart(size_t frame, Backend backend) const {
-    const auto &positions = groups(backend);
-    return *std::prev(std::upper_bound(positions.begin(), positions.end(), frame));
-}
 
 const char *backendName(Backend backend) {
     if (backend.mode == Backend::Hybrid) return "FFmpeg CPU + D3D11VA";
@@ -193,115 +82,27 @@ const std::vector<Backend> &gpuChoices(Codec codec) {
     };
     static const auto hevc = enumerate(Codec::HEVC);
     static const auto avc = enumerate(Codec::AVC);
-    return codec == Codec::AVC ? avc : hevc;
+    static const auto av1 = enumerate(Codec::AV1);
+    return codec == Codec::AV1 ? av1 : codec == Codec::AVC ? avc : hevc;
 }
 
 std::string backendVersion(Backend backend) {
     if (backend != Backend::HiSi) {
 #ifdef WITH_FFMPEG
-        if (backend.gpu() && !backend.supports() && !backend.supports(0, Codec::AVC))
+        if (backend.gpu() && !backend.supports() && !backend.supports(0, Codec::AVC) &&
+            !backend.supports(0, Codec::AV1))
             throw runtime_error("No compatible video adapter selection");
         return ffmpegVersion();
 #else
         throw runtime_error("FFmpeg disabled in this build");
 #endif
     }
-    IVIDEO_ALG_VERSION_STRU version{};
-    if (SS_H265D_GetVersion(&version) != IH265D_OK) return "unknown";
-    version.cVersionChar[sizeof(version.cVersionChar) - 1] = 0;
-    version.cReleaseTime[sizeof(version.cReleaseTime) - 1] = 0;
-    return std::string(reinterpret_cast<char *>(version.cVersionChar)) + " (" +
-           reinterpret_cast<char *>(version.cReleaseTime) + ")";
+    return hisiVersion();
 }
-
-namespace {
-void *allocate(UINT32, UINT32 bytes) { return std::malloc(bytes); }
-void release(UINT32, void *p) { std::free(p); }
-void logMessage(UINT32, IVIDEO_ALG_LOG_LEVEL, INT8 *, ...) {}
-
-[[noreturn]] void fail(const char *where, INT32 code) {
-    char msg[96];
-    std::snprintf(msg, sizeof msg, "HiSi %s failed (0x%08x)", where, unsigned(code));
-    throw runtime_error(msg);
-}
-
-class HiSi final : public Channel {
-    IH265DEC_HANDLE handle = nullptr;
-    IH265DEC_OUTARGS out{};
-
-public:
-    HiSi(const Sequence &s, unsigned channel, bool multi, const Sink &sink) : Channel(s, sink) {
-        IH265D_INIT_PARAM init{};
-        init.uiChannelID = channel;
-        init.iMaxWidth = s.width;
-        init.iMaxHeight = s.height;
-        init.iMaxRefNum = s.references;
-        init.uiBitDepth = s.depth;
-        init.iMaxVPSNum = 16;
-        init.iMaxSPSNum = 16;
-        init.iMaxPPSNum = 64;
-        init.eThreadType = multi ? IH265D_MULTI_THREAD : IH265D_SINGLE_THREAD;
-        init.eOutputOrder = IH265D_DISPLAY_ORDER;
-        init.MallocFxn = allocate;
-        init.FreeFxn = release;
-        init.LogFxn = logMessage;
-        const auto rc = SS_H265D_Create(&handle, &init);
-        if (rc != IH265D_OK) fail("SS_H265D_Create", rc);
-    }
-
-    ~HiSi() override { SS_H265D_Delete(handle); }
-
-    bool submit(const uint8_t *data, size_t bytes, size_t index) override {
-        const auto &s = sequence;
-        const bool drain = !bytes;
-        IH265DEC_INARGS in{};
-        in.eDecodeMode = drain ? IH265D_DECODE_END : IH265D_DECODE;
-        in.pStream = const_cast<UINT8 *>(data);
-        if (!drain) {
-            if (bytes > UINT32_MAX) throw runtime_error("Oversize access unit");
-            in.uiStreamLen = static_cast<UINT32>(bytes);
-            in.uiTimeStamp = index;
-        }
-
-        for (;;) {
-            out.uiBytsConsumed = 0;
-            out.eDecodeStatus = IH265D_STATUS_ERR_HANDLE;
-            const auto rc = SS_H265D_DecodeFrame(handle, &in, &out);
-            if (rc != IH265D_OK && rc != IH265D_NEED_MORE_BITS) fail("SS_H265D_DecodeFrame", rc);
-            if (out.uiBytsConsumed > in.uiStreamLen) throw runtime_error("Invalid HiSi input offset");
-            in.pStream += out.uiBytsConsumed;
-            in.uiStreamLen -= out.uiBytsConsumed;
-            if (out.eDecodeStatus == IH265D_STATUS_NEED_MORE_BITS) {
-                if (drain || in.uiStreamLen) throw runtime_error("Incomplete HEVC access unit");
-                return true;
-            }
-            if (out.eDecodeStatus == IH265D_STATUS_NO_PICTURE) {
-                if (!drain) throw runtime_error("Missing decoded frames");
-                return true;
-            }
-            if (out.eDecodeStatus != IH265D_STATUS_GETDISPLAY || out.bIsError)
-                throw runtime_error("Invalid HiSi output picture");
-            const auto w = out.uiDecWidth, h = out.uiDecHeight;
-            if (!w || !h || w > s.width || h > s.height || out.uiYStride < w ||
-                out.uiUVStride < (w + 1) / 2 || !out.pucOutYUV[0] || !out.pucOutYUV[1] ||
-                !out.pucOutYUV[2] || out.uiBitDepthC != out.uiBitDepthY ||
-                (out.uiBitDepthY != 8 && out.uiBitDepthY != 10))
-                throw runtime_error("Invalid HiSi YUV format");
-            Frame frame{{out.pucOutYUV[0], out.pucOutYUV[1], out.pucOutYUV[2]},
-                        {out.uiYStride, out.uiUVStride, out.uiUVStride},
-                        w, h, out.uiBitDepthY, s.matrix, s.fullRange};
-            if (!display(frame)) return false;
-        }
-    }
-};
-} // namespace
 
 std::unique_ptr<Channel> makeChannel(const Sequence &s, const Options &opt, const Sink &sink,
                                      unsigned channel) {
-    if (opt.backend == Backend::HiSi) {
-        if (s.codec != Codec::HEVC) throw runtime_error("H.264 requires FFmpeg");
-        return std::make_unique<HiSi>(s, channel, opt.threads == 2, sink);
-    }
+    if (opt.backend == Backend::HiSi) return makeHiSi(s, opt, sink, channel);
 #ifdef WITH_FFMPEG
     if (opt.backend.combined() || !opt.backend.supports(s.depth, s.codec))
         throw runtime_error("Expected a single compatible decoder");
@@ -325,15 +126,15 @@ Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start)
     if (opt.gpuResident && (opt.backend.mode != Backend::D3D11 || sink ||
                             opt.until != std::chrono::steady_clock::time_point{}))
         throw runtime_error("GPU-resident output requires a whole-stream benchmark without a pixel sink");
-    if (opt.backend == Backend::HiSi && s.codec == Codec::AVC)
-        throw runtime_error("HiSi SDK only supports H.265. Select FFmpeg for H.264.");
+    if (opt.backend == Backend::HiSi && s.codec != Codec::HEVC)
+        throw runtime_error("HiSi SDK only supports H.265. Select FFmpeg for H.264 or AV1.");
     if (opt.backend == Backend::FFmpegPlain) {
         if (opt.jobs > 1 || opt.threads > 1)
             throw runtime_error("FFmpeg plain uses a single job and a single decoder thread");
         opt.jobs = opt.threads = 1;
     } else if (opt.backend.gpu()) {
         if (!opt.backend.supports(s.depth, s.codec)) throw runtime_error("Unsupported GPU selection or video profile");
-        if (groups.size() < opt.backend.lanes()) throw runtime_error("Not enough independent IDR groups");
+        if (groups.size() < opt.backend.lanes()) throw runtime_error("Not enough independent picture groups");
         if (opt.jobs > 1 || opt.threads > 1) throw runtime_error("GPU and hybrid parallelism is automatic");
         opt.jobs = opt.ordered || !hybrid ? unsigned(opt.backend.lanes()) * opt.gpuSessions : 0;
         opt.threads = 1;

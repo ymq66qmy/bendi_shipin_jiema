@@ -1,5 +1,6 @@
-#include "network.h"
+#include "sender.h"
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
 
 namespace {
@@ -36,7 +37,7 @@ int wmain(int argc, wchar_t **argv) try {
         else throw std::runtime_error("Invalid arguments. Run stream_send.exe for usage.");
     }
     if (path.empty()) {
-        std::puts("stream_send.exe -i video.h265 [--tcp|--udp] [--host 127.0.0.1] [--port 9000] "
+        std::puts("stream_send.exe -i video.h265|.h264|.ivf|.obu [--tcp|--udp] [--host 127.0.0.1] [--port 9000] "
                   "[--fps N (0 = unlimited)] [--frames N] [--retry N] [--hvs1]");
         return 2;
     }
@@ -44,8 +45,7 @@ int wmain(int argc, wchar_t **argv) try {
     const auto rate = fps.value_or(input.sequence().fps > 0 ? input.sequence().fps : 25);
     if (!frames) frames = input.size();
     std::printf("%s %ls:%u codec=%s frames=%zu fps=%.3f\n", to.udp ? "UDP" : "TCP",
-                to.address.c_str(), unsigned(to.port), input.sequence().codec == hevc::Codec::AVC ?
-                "H.264" : "H.265", frames, rate);
+                to.address.c_str(), unsigned(to.port), hevc::codecName(input.sequence().codec), frames, rate);
     if (to.udp && retries) throw std::runtime_error("--retry requires TCP");
     net::sendStream(to, input, rate, frames, legacy, retries);
     std::printf("sent=%zu\n", frames);
