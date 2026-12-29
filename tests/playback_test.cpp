@@ -184,7 +184,7 @@ int wmain(int argc, wchar_t **argv) try {
     read(6);
     require(frame->backend == hevc::Backend::FFmpeg && frame->cumulative.frames == 1, "Wrong FFmpeg IDR position");
     // A short synthetic 60 fps test pattern with B frames and three IDRs.
-    const auto avc = root / "tests" / "avc-sample.264";
+    const auto avc = root / "avc-sample.264";
     if (!std::filesystem::exists(avc)) return 0;
     playback.request(avc, 0, true, hevc::Backend::HiSi);
     for (size_t i = 0; i <= 17; ++i) read(i);

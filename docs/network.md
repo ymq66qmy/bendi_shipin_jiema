@@ -1,5 +1,7 @@
 # TCP / UDP 网口采集
 
+准备接入新协议或模拟断线时，请看[协议层维护与 StreamLab 联调指南](协议层与附属推流代码.md)。[独立推流工程](../附属推流代码.zip)提供图形界面和可复现故障参数的命令行工具。下文的 `stream_send.exe` 是随播放器构建的简易发送端。
+
 ## 保存和回放
 
 1. 按 **Ctrl+N** 打开网口采集，可勾选 **原始数据**、**纯码流** 或同时勾选两项。默认保存到 Windows“视频”下的“播放器采集”文件夹。可在开始采集前填写绝对路径或点“浏览”选择其他目录。每次新建监听默认关闭保存。
@@ -21,12 +23,12 @@
 2. 点 **开始采集**，看到“正在监听”后再启动发送端。两端的协议和端口必须相同。发送端 `--host` 填接收机的实际 IPv4 地址。
 3. 播放器会持续监听，断线或正常结束时保留最后一帧。同一端口再次收到新推流时会自动恢复，无需重开窗口。点 **停止采集**、按 S 或直接打开本地文件即可退出。
 
-在仓库根目录运行下面的示例。相同协议和端口的多次推流可以共用一次监听。
+在仓库根目录运行下面的示例。命令中的 `build-release` 是源码构建目录。使用本机发布包时，播放器、解码器和推流工具位于 `dist\network`。相同协议和端口的多次推流可以共用一次监听。
 
 ```powershell
-.\build-release\stream_send.exe --tcp --retry 5 --host 127.0.0.1 --port 9000 -i .\test.h265
-.\build-release\stream_send.exe --udp --port 9000 -i .\samples\UVG-60fps\UVG-2160p60.h264 --frames 300
-.\build-release\stream_send.exe --tcp --port 9000 -i .\samples\UVG-60fps\UVG-1440p60.h265 --fps 60
+.\build-release\stream_send.exe --tcp --retry 5 --host 127.0.0.1 --port 9000 -i .\测试视频\test.h265
+.\build-release\stream_send.exe --udp --port 9000 -i .\测试视频\UVG-60fps\UVG-2160p60.h264 --frames 300
+.\build-release\stream_send.exe --tcp --port 9000 -i .\测试视频\UVG-60fps\UVG-1440p60.h265 --fps 60
 ```
 
 `stream_send.exe` 默认 TCP，目标 `127.0.0.1:9000`。它使用原有文件索引按解码顺序发送完整压缩帧，默认采用码流帧率，缺少时间信息时使用 25 帧/s。`--frames N` 只发前 N 帧，`--fps N` 指定发送速度，`--fps 0` 取消限速。UDP 满速发送可能导致接收缓冲区溢出。
@@ -54,15 +56,15 @@ TCP 发送工具可加 `--retry 5`，连接或发送报错后最多重试五次�
 
 ## AV1 样片
 
-- [Chromium test-25fps.av1.ivf](https://raw.githubusercontent.com/chromium/chromium/main/media/test/data/test-25fps.av1.ivf) 是 320×240、25 fps、250 帧的 AV1 测试视频。文件保存在 `samples/AV1/test-25fps.av1.ivf`。这段素材只有开头一个可独立恢复的关键帧，适合做完整收发测试。
+- [Chromium test-25fps.av1.ivf](https://raw.githubusercontent.com/chromium/chromium/main/media/test/data/test-25fps.av1.ivf) 是 320×240、25 fps、250 帧的 AV1 测试视频。文件保存在 `测试视频/AV1/test-25fps.av1.ivf`。这段素材只有开头一个可独立恢复的关键帧，适合做完整收发测试。
 - [FFmpeg FATE 测试向量](https://fate-suite.ffmpeg.org/av1-test-vectors/) 中的 `av1-1-b8-02-allintra.ivf` 用于逐帧定位。`av1-1-b10-23-film_grain-50.ivf` 测试胶片颗粒。Intel Iris Xe 上的颗粒合成与 CPU 参考图像出现差异，因此播放器对声明胶片颗粒的 AV1 自动选用 CPU。命令行强制指定 GPU 会明确报错。
-- `samples/AV1/pattern-1080p60-10bit.obu` 是本机用 SVT-AV1 编码的测试图案，1920×1080、10 位，共 72 帧，包含三个独立画面组。建议在 StreamLab 里将帧率设为 60，开启循环后再模拟丢包和断线。下载样片和大图案均留在本机的 `samples/`。
-- `tests/av1-sample.obu` 是由程序生成图案并用 libaom 编码的 12 帧小样片，160×96，含三个独立画面组。自动测试可脱离网络下载运行。
+- `测试视频/AV1/pattern-1080p60-10bit.obu` 是本机用 SVT-AV1 编码的测试图案，1920×1080、10 位，共 72 帧，包含三个独立画面组。建议在 StreamLab 里将帧率设为 60，开启循环后再模拟丢包和断线。下载样片和大图案均留在本机的 `测试视频/`。
+- `测试视频/av1-sample.obu` 是由程序生成图案并用 libaom 编码的 12 帧小样片，160×96，含三个独立画面组。自动测试可脱离网络下载运行。
 
 从工程根目录执行本地播放、像素验证或 TCP/UDP 回环测试。使用最后一条发送命令时，先在播放器中按 Ctrl+N 开启 UDP 监听。
 
 ```powershell
-$video = '.\samples\AV1\test-25fps.av1.ivf'
+$video = '.\测试视频\AV1\test-25fps.av1.ivf'
 .\build-release\player.exe -i $video
 .\build-release\decoder.exe --list-gpus
 .\build-release\decoder.exe -i $video --verify
@@ -102,8 +104,8 @@ $video = '.\samples\AV1\test-25fps.av1.ivf'
 
 ```powershell
 ctest --test-dir build-release -R network --output-on-failure
-.\build-release\network_test.exe .\samples\UVG-60fps\UVG-1080p60.h265 3900 60
-.\build-release\network_test.exe .\samples\UVG-60fps\UVG-2160p60.h265 fast
+.\build-release\network_test.exe .\测试视频\UVG-60fps\UVG-1080p60.h265 3900 60
+.\build-release\network_test.exe .\测试视频\UVG-60fps\UVG-2160p60.h265 fast
 ```
 
 `network_test.exe 文件 [帧数] [发送帧率] [tcp|udp]` 自动绑定本机临时端口，默认依次验证两种协议。常规测试要求没有丢帧，检查接收字节数、解码帧数、是否在发送过程中出画，以及整片或完整画面组的末帧像素。海思 SDK 从中间 IDR 新建通道与连续解码可能产生像素差异，对比基准使用从头连续播放。
@@ -118,7 +120,7 @@ ctest --test-dir build-release -R network --output-on-failure
 
 ### 原 HVS1 版本的 UVG 回环实测
 
-2026-12-29 在 Windows x64 上用 `samples/UVG-60fps/` 的六段视频，按 60 帧/s 向 `127.0.0.1` 推流。下表为每种编码、每种协议单独运行时的接收帧数与解码帧数。H.264 使用 FFmpeg CPU，H.265 使用海思。
+2026-12-29 在 Windows x64 上用 `测试视频/UVG-60fps/` 的六段视频，按 60 帧/s 向 `127.0.0.1` 推流。下表为每种编码、每种协议单独运行时的接收帧数与解码帧数。H.264 使用 FFmpeg CPU，H.265 使用海思。
 
 | 样片 | 每次发送 | TCP 接收 / 解码 | UDP 接收 / 解码 |
 | --- | ---: | ---: | ---: |

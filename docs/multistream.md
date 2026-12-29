@@ -6,7 +6,7 @@
 
 ## 65 秒样片与单路完整解码
 
-每段 3900 帧，60 帧/s，8 位 YUV 4:2:0，Annex B 裸码流，无音频。下表中的文件保存在测试机的 `samples/UVG-60fps/` 目录，不随 Git 分发。可将这些文件拖到播放器里。播放帧率选“码流帧率”即可按 60 帧/s 播放。单路按播放器的 FFmpeg CPU 参数测试，一路解码器开三个帧线程，包含创建与排空，不包含读文件、建索引、转色和显示。
+每段 3900 帧，60 帧/s，8 位 YUV 4:2:0，Annex B 裸码流，无音频。下表中的文件保存在测试机的 `测试视频/UVG-60fps/` 目录，不随 Git 分发。可将这些文件拖到播放器里。播放帧率选“码流帧率”即可按 60 帧/s 播放。单路按播放器的 FFmpeg CPU 参数测试，一路解码器开三个帧线程，包含创建与排空，不包含读文件、建索引、转色和显示。
 
 | 分辨率 | 文件 | 实际平均码率 | 输出帧数 | 解码耗时 | 平均帧/s |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -43,7 +43,7 @@
 
 ## 素材来源与制作
 
-原始视频来自芬兰坦佩雷大学 Ultra Video Group 的 [UVG Dataset](https://ultravideo.fi/dataset.html)，采用 [CC BY-NC 3.0](https://creativecommons.org/licenses/by-nc/3.0/) 非商业许可。请保留署名和来源。原始 4K HEVC 文件位于 本机 `samples/UVG/`。
+原始视频来自芬兰坦佩雷大学 Ultra Video Group 的 [UVG Dataset](https://ultravideo.fi/dataset.html)，采用 [CC BY-NC 3.0](https://creativecommons.org/licenses/by-nc/3.0/) 非商业许可。请保留署名和来源。原始 4K HEVC 文件位于 本机 `测试视频/UVG/`。
 
 引用 A. Mercat, M. Viitanen and J. Vanne, “[UVG dataset: 50/120fps 4K sequences for video codec analysis and development](https://doi.org/10.1145/3339825.3394937),” ACM MMSys, 2020.
 

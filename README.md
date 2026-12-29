@@ -8,6 +8,7 @@
 
 ## 项目说明
 
+- [协议层维护与 StreamLab 编译、联调指南](docs/协议层与附属推流代码.md) · [附属推流代码.zip](附属推流代码.zip)（独立 Windows 工程，含图形界面、命令行与回环测试）
 - [采集、协议、帧缓存、恢复、解码和显示的接口及扩展方法](docs/pipeline.md)
 - [性能测试与历史版本比较](BENCHMARK.md) · [分支、标签与旧版代码](BRANCHES.md)
 - [海思与 FFmpeg 解码库、运行文件及版本来源](Windows/README.md)
@@ -17,7 +18,7 @@
 
 ## 播放器
 
-双击 `build-release/player.exe`，点“打开文件”或把视频拖进窗口。也可以在命令行执行 `.\build-release\player.exe -i .\test.h265`。原来的 `msvcexplme.exe -i 文件名` 仍可用。
+本机已编译的程序保存在 `dist/network/`，可直接打开 `dist/network/player.exe`。从源码构建的程序在 `build-release/`，下文命令以此为例。点“打开文件”或把视频拖进窗口。也可以在命令行执行 `.\build-release\player.exe -i .\测试视频\test.h265`。原来的 `msvcexplme.exe -i 文件名` 仍可用。
 
 | 操作 | 快捷键或鼠标 |
 | --- | --- |
@@ -45,11 +46,11 @@
 2. 看到“正在监听”后，在仓库根目录执行与接收端匹配的一条命令。每次只显示一路。推流结束或中断后保持监听，可直接再次推流。点“停止采集”或按 S 释放端口。
 
 ```powershell
-.\build-release\stream_send.exe --tcp --retry 5 -i .\samples\UVG-60fps\UVG-1080p60.h265
-.\build-release\stream_send.exe --udp -i .\samples\UVG-60fps\UVG-1080p60.h264
+.\build-release\stream_send.exe --tcp --retry 5 -i .\测试视频\UVG-60fps\UVG-1080p60.h265
+.\build-release\stream_send.exe --udp -i .\测试视频\UVG-60fps\UVG-1080p60.h264
 ```
 
-没有扩展样片时可用仓库内的 `-i .\test.h265`。跨机推流时，播放器填写接收机网卡的 IPv4 地址，发送命令加 `--host 接收机IPv4 --port 9000`。默认 [HVS2 协议](docs/network.md) 包含会话号、帧间隔和整帧 CRC32，接收端也兼容 HVS1。其他设备接入时需按协议封装。
+没有扩展样片时可用仓库内的 `-i .\测试视频\test.h265`。跨机推流时，播放器填写接收机网卡的 IPv4 地址，发送命令加 `--host 接收机IPv4 --port 9000`。默认 [HVS2 协议](docs/network.md) 包含会话号、帧间隔和整帧 CRC32，接收端也兼容 HVS1。其他设备接入时需按协议封装。
 
 数据停顿时保留上一帧。重连、缺帧或解码出错后自动寻找带参数集的独立 IDR。缓存积压时优先减少预览转色，仍跟不上时跳至较新的独立帧。媒体信息中可查看缓存占用、中断次数、缓存丢弃和跳过预览的帧数。
 
@@ -107,21 +108,21 @@ cmake --build --preset mingw-release -j 4
 ctest --test-dir build-release --output-on-failure
 .\build-release\player.exe
 .\build-release\decoder.exe --version
-.\build-release\decoder.exe --decoder hisi -i .\test.h265 --repeat 5
-.\build-release\decoder.exe --decoder ffmpeg -i .\test.h265 --repeat 5
-.\build-release\decoder.exe --decoder ffmpeg-plain -i .\test.h265 --verify
+.\build-release\decoder.exe --decoder hisi -i .\测试视频\test.h265 --repeat 5
+.\build-release\decoder.exe --decoder ffmpeg -i .\测试视频\test.h265 --repeat 5
+.\build-release\decoder.exe --decoder ffmpeg-plain -i .\测试视频\test.h265 --verify
 .\build-release\decoder.exe --list-gpus
-.\build-release\decoder.exe --decoder gpu -i .\test.h265 --verify
-.\build-release\decoder.exe --decoder hybrid --adapter 0 -i .\test.h265 --verify
+.\build-release\decoder.exe --decoder gpu -i .\测试视频\test.h265 --verify
+.\build-release\decoder.exe --decoder hybrid --adapter 0 -i .\测试视频\test.h265 --verify
 ```
 
 ### 测试视频与运行文件
 
-仓库提供 [test.h265](test.h265)，分辨率 1280×720，共 1648 帧，文件大小 17,187,825 字节。历史分支的测试也可以使用这份样片。
+仓库提供 [test.h265](测试视频/test.h265)，分辨率 1280×720，共 1648 帧，文件大小 17,187,825 字节。历史分支的测试也可以使用这份样片。
 
-另有一个由测试图案生成的 12 帧 AV1 小样片 `tests/av1-sample.obu`，用于 CPU、GPU、断流恢复和协议替换测试。[AV1 样片和运行命令](docs/network.md#av1-样片)。其余视频只保存在测试机。放入 `record.h265`、`bigbuckbunny_480x272.h265`、`111.h265` 和 `tests/avc-sample.264` 后重新配置 CMake，可运行额外的分辨率、异常输入与 H.264 测试。`samples/` 中的扩展样片用于性能评估。
+另有一个由测试图案生成的 12 帧 AV1 小样片 `测试视频/av1-sample.obu`，用于 CPU、GPU、断流恢复和协议替换测试。[AV1 样片和运行命令](docs/network.md#av1-样片)。其余视频只保存在测试机。在 `测试视频/` 下放入 `record.h265`、`bigbuckbunny_480x272.h265`、`111.h265` 和 `avc-sample.264` 后重新配置 CMake，可运行额外的分辨率、异常输入与 H.264 测试。`测试视频/` 中的扩展样片用于性能评估。
 
-独立运行时将 `player.exe`、`stream_send.exe`、`decoder.exe`、同目录下的 DLL 和 `ffmpeg/` 一起复制到同一目录，例如 `dist/`。发布目录和构建缓存均不随源码分发。
+独立运行时将 `player.exe`、`stream_send.exe`、`decoder.exe`、同目录下的 DLL 和 `ffmpeg/` 一起复制到同一目录，例如 `dist/network/`。发布目录和构建缓存均不随源码分发。
 
 ### 海思 SDK
 

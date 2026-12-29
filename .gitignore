@@ -17,12 +17,10 @@
 frame_*.png
 *.yuv
 
-# 本机扩展测试视频（原片、转码样片和异常格式样片）
-/samples/
-/111.h265
-/bigbuckbunny_480x272.h265
-/record.h265
-/tests/avc-sample.264
+# 仅跟踪自动测试必需的两份样片，其余原片、转码和录制文件保留在本机
+/测试视频/*
+!/测试视频/test.h265
+!/测试视频/av1-sample.obu
 
 # 可选 FFmpeg 离线开发包
 /Windows/ffmpeg/bin/
