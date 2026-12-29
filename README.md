@@ -10,7 +10,7 @@ Windows x64 播放器按 Annex B 码流中的参数集自动识别 H.264 / AVC �
 
 - [性能测试与历史版本比较](BENCHMARK.md) · [分支、标签与旧版代码](BRANCHES.md)
 - [海思与 FFmpeg 解码库、运行文件及版本来源](Windows/README.md)
-- [网口设置、HVS1 帧格式与回环测试](docs/network.md)
+- [网口设置、断线恢复、HVS2 / HVS1 帧格式与回环测试](docs/network.md)
 - [1080p、1440p、2160p 单路和 16 路解码测试](docs/multistream.md)
 - [720p 播放器测速复查](docs/test-720p-speed.md) · [持续解码时的 CPU 功耗和频率](docs/test-720p-power.md)
 
@@ -37,14 +37,16 @@ Windows x64 播放器按 Annex B 码流中的参数集自动识别 H.264 / AVC �
 ### 网口采集
 
 1. 打开 `build-release/player.exe`，点 **网口采集**。选 TCP 或 UDP，本机测试保留 `127.0.0.1` 和端口 `9000`，点 **开始采集**。
-2. 看到“正在监听”后，在仓库根目录执行与接收端匹配的一条命令。每次采集接收一路推流，下一次发送前重新开始采集。
+2. 看到“正在监听”后，在仓库根目录执行与接收端匹配的一条命令。每次只显示一路。推流结束或中断后保持监听，可直接再次推流。点“停止采集”或按 S 释放端口。
 
 ```powershell
-.\build-release\stream_send.exe --tcp -i .\samples\UVG-60fps\UVG-1080p60.h265
+.\build-release\stream_send.exe --tcp --retry 5 -i .\samples\UVG-60fps\UVG-1080p60.h265
 .\build-release\stream_send.exe --udp -i .\samples\UVG-60fps\UVG-1080p60.h264
 ```
 
-没有扩展样片时可用仓库内的 `-i .\test.h265`。跨机推流时，播放器填写接收机网卡的 IPv4 地址，发送命令加 `--host 接收机IPv4 --port 9000`。接收端按 [HVS1 协议](docs/network.md) 解析带帧头、序号、长度和帧尾的 Annex B 图像。其他设备接入时需按该协议封装。
+没有扩展样片时可用仓库内的 `-i .\test.h265`。跨机推流时，播放器填写接收机网卡的 IPv4 地址，发送命令加 `--host 接收机IPv4 --port 9000`。默认 [HVS2 协议](docs/network.md) 包含会话号、帧间隔和整帧 CRC32，接收端也兼容 HVS1。其他设备接入时需按协议封装。
+
+数据停顿时保留上一帧。重连、缺帧或解码出错后自动寻找带参数集的独立 IDR。缓存积压时优先减少预览转色，仍跟不上时跳至较新的独立帧。媒体信息中可查看缓存占用、中断次数、缓存丢弃和跳过预览的帧数。
 
 ### 解码方式
 

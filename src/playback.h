@@ -56,7 +56,8 @@ struct Surface {
 
 struct LiveStatus {
     net::Status input;
-    size_t decoded = 0, skipped = 0;
+    size_t decoded = 0, skipped = 0, decodeErrors = 0, previewSkipped = 0;
+    std::string lastError;
     bool waitingForKey = true, ended = false;
 };
 

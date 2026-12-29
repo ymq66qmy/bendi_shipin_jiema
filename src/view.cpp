@@ -27,6 +27,24 @@ Text fpsText(double fps) {
     return s;
 }
 
+Text reception(const LiveStatus &live) {
+    const auto &in = live.input;
+    if (!in.port) return L"正在启动…";
+    if (in.rebinding) return L"网口不可用，正在重新监听";
+    if (!in.connections) return L"正在监听";
+    if (!in.connected) return in.interrupted ? L"连接中断，等待重连" : live.ended ?
+        L"本次推流结束，等待下一路" : L"正在排空解码器";
+    if (in.stalled) return L"数据停顿，等待恢复";
+    if (in.waitingAfterDrop) return L"缓存已满，等待下一个 IDR";
+    if (live.waitingForKey) {
+        if (live.lastError.find("requires FFmpeg") != std::string::npos ||
+            live.lastError.find("FFmpeg runtime") != std::string::npos)
+            return L"请检查 FFmpeg 运行库或切换码流";
+        return live.lastError.empty() ? L"等待独立关键帧" : L"解码出错，等待下一个 IDR";
+    }
+    return L"正在接收";
+}
+
 Text cpuName() {
     wchar_t name[160]{};
     DWORD bytes = sizeof(name);
@@ -184,7 +202,8 @@ struct Canvas {
         label(L"视频参数", {x + 18, y, 100, 28}, 15, paper, StringAlignmentNear, true);
         Text status = state == S::Ended ? L"已结束" : state == S::Paused ? L"已暂停" :
                       state == S::Stopped ? L"已停止" : state == S::Failed ? L"已中断" :
-                      live ? L"采集中" : L"播放中";
+                      live ? (!live->input.connected ? L"监听中" : live->input.stalled ? L"停顿中" :
+                              live->waitingForKey || live->input.waitingAfterDrop ? L"同步中" : L"采集中") : L"播放中";
         dot(l.w - 77, y + 14, 3, accent);
         label(status, {l.w - 70, y, 50, 28}, 13, accent, StringAlignmentFar);
         y += 35;
@@ -211,11 +230,12 @@ struct Canvas {
             f.backend == hevc::Backend::FFmpegPlain ? L"CPU 无加速" : L"CPU 软件解码",
             (f.backend == hevc::Backend::HiSi ? L"HiSi  " : L"FFmpeg  ") + f.version);
         if (live) {
-            row(L"完整接收", std::to_wstring(live->input.frames) + L" 帧");
-            row(L"解码输出", std::to_wstring(live->decoded) + L" 帧", accent);
-            row(L"丢失或溢出", std::to_wstring(live->input.lost) + L" 帧");
-            row(L"等待关键帧", L"跳过 " + std::to_wstring(live->skipped) + L" 帧");
-            row(L"无效数据报", std::to_wstring(live->input.invalid) + L" 个");
+            const auto &in = live->input;
+            row(L"缓存占用", std::to_wstring(in.queued) + L" 帧 · " + decimal(in.queuedBytes / 1048576.0) + L" MiB", accent);
+            row(L"连接 / 中断", std::to_wstring(in.connections) + L" / " + std::to_wstring(in.interruptions));
+            row(L"缓存丢弃", std::to_wstring(in.dropped) + L" 帧");
+            row(L"跳过预览", std::to_wstring(live->previewSkipped) + L" 帧");
+            row(L"解码错误", std::to_wstring(live->decodeErrors) + L" 次");
             return;
         }
         row(L"满速实测", measurement, accent);
@@ -250,10 +270,9 @@ struct Canvas {
                     const Text &error) {
         const auto &input = live.input;
         const int y = l.h - l.bottom;
-        const Color ink = state == S::Failed ? Color(255, 161, 126) : accent;
-        const Text status = !error.empty() ? error : live.ended ? L"采集结束  ·  按 S 返回" :
-            !input.port ? L"正在启动…" : !input.connected ? L"正在监听" :
-            live.waitingForKey ? L"等待独立关键帧" : L"正在接收";
+        const Color ink = state == S::Failed || input.interrupted || input.stalled || !live.lastError.empty()
+                          ? Color(255, 161, 126) : accent;
+        const Text status = !error.empty() ? error : reception(live);
         dot(32, y + 28, 4, ink);
         label(status, {44, y + 11, l.w - 340, 34}, 15, ink, StringAlignmentNear, true);
         label(ep.label(), {l.w - 304, y + 11, 274, 34}, 15, paper, StringAlignmentFar, true, true);
@@ -267,7 +286,7 @@ struct Canvas {
         };
         metric(0, L"收帧", input.frames);
         metric(1, L"解码", live.decoded);
-        metric(2, L"丢帧", input.lost);
+        metric(2, L"缺帧", input.lost);
         metric(3, L"跳过", live.skipped);
         metric(4, L"坏包", input.invalid);
     }
@@ -409,11 +428,10 @@ void Player::paint(HDC output) {
         if (!frame && network) {
             const int y = l.middle();
             c.label(endpoint.label(), {0, y - 54, l.w, 40}, 24, accent, StringAlignmentCenter, true);
-            const Text hint = !failure.empty() ? failure : !live.input.port ? L"正在打开网口…" :
-                live.input.connected ? L"等待带参数集的独立关键帧…" :
+            const Text hint = !failure.empty() ? failure : live.input.connections || !live.input.port ? reception(live) :
                 endpoint.udp ? L"等待 UDP 视频数据…" : L"等待 TCP 推流端连接…";
             c.label(hint, {20, y, l.w - 40, 32}, 17, paper, StringAlignmentCenter);
-            c.label(failure.empty() ? L"使用 stream_send 发送 HVS1 格式的码流" : L"点击“网口采集”重新设置",
+            c.label(failure.empty() ? L"使用 stream_send 发送 HVS1 / HVS2 格式的码流" : L"点击“网口采集”重新设置",
                     {0, y + 40, l.w, 24}, 14, secondary, StringAlignmentCenter);
         } else if (!frame) c.splash(l, waiting, failure, hot(A::Select));
         if (showInfo) {

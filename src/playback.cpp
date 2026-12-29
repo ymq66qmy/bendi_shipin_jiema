@@ -124,6 +124,23 @@ std::wstring versionLabel(hevc::Backend backend) {
 unsigned playbackThreads(hevc::Backend backend) {
     return backend == hevc::Backend::HiSi ? 2 : backend == hevc::Backend::FFmpeg ? 3 : 1;
 }
+
+// A missing key flag is recoverable when the payload itself contains
+// parameter sets. Stream::repeatable verifies the actual IDR below.
+bool parameterSets(const std::vector<uint8_t> &data) {
+    for (size_t i = 2; i + 1 < data.size(); ++i) {
+        if (data[i] != 1 || data[i - 1] || data[i - 2]) continue;
+        const auto nal = data[i + 1];
+        if ((nal >> 1) == 32 || ((nal & 0x9f) == 7 && (nal & 0x60))) return true;
+    }
+    return false;
+}
+
+bool sameFormat(const hevc::Sequence &a, const hevc::Sequence &b) {
+    return a.codec == b.codec && a.width == b.width && a.height == b.height &&
+           a.depth == b.depth && a.references == b.references && a.fps == b.fps &&
+           a.matrix == b.matrix && a.fullRange == b.fullRange;
+}
 } // namespace
 
 Playback::Playback(HWND window) : window_(window), worker_(&Playback::run, this) {}
@@ -257,15 +274,32 @@ void Playback::run() {
             }
             auto label = stream ? versionLabel(backend) : std::wstring{};
             auto sequence = stream ? stream->sequence() : hevc::Sequence{};
+            uint64_t connection = 0;
             DecodeSample cumulative;
             auto start = Clock::now();
+            auto lastPreview = Clock::time_point{};
             auto cancelled = [&] { return active != generation_; };
             const hevc::Sink consume = [&](const hevc::Picture &picture) {
                 const auto work = Clock::now() - start;
-                cumulative.add(work);
                 std::unique_lock guard(mutex_);
                 if (cancelled()) return false;
+                if (local && connection != live_.input.connections) return true;
+                cumulative.add(work);
                 rate_.record(Clock::now(), work);
+                if (local) {
+                    ++live_.decoded;
+                    // Preserve all references and decode in order under load.
+                    // Save the BGRA conversion first, before sacrificing GOPs.
+                    const auto queued = live_.input.queued;
+                    const auto spacing = std::chrono::milliseconds(queued >= 16 ? 66 : 33);
+                    const auto now = Clock::now();
+                    if (queued >= 8 && now - lastPreview < spacing) {
+                        ++live_.previewSkipped;
+                        start = now;
+                        return true;
+                    }
+                    lastPreview = now;
+                }
                 if (picture.number >= target) {
                     changed_.wait(guard, [&] { return cancelled() || pending_.size() < 3; });
                     if (cancelled()) return false;
@@ -293,7 +327,7 @@ void Playback::run() {
                     // Keep the previous preview available until its replacement
                     // is ready. A slow UI never blocks the live decoder.
                     if (local) {
-                        live_.decoded = cumulative.frames;
+                        if (connection != live_.input.connections) return true;
                         if (!pending_.empty()) {
                             pending_.back().swap(frame);
                             spare_.push_back(std::move(frame));
@@ -308,53 +342,99 @@ void Playback::run() {
                 return true;
             };
             if (local) {
+                const auto preferred = backend;
                 net::Receiver receiver(*local, [&](const net::Status &status) {
                     std::lock_guard guard(mutex_);
-                    if (!cancelled()) live_.input = status;
+                    if (cancelled()) return;
+                    if (status.connections != live_.input.connections) {
+                        live_.ended = false;
+                        live_.waitingForKey = true;
+                        live_.lastError.clear();
+                        rate_ = DecodeRate{};
+                        // Keep the displayed surface, never publish a queued
+                        // or in-flight preview from the previous connection.
+                        if (!pending_.empty()) {
+                            spare_.push_back(std::move(pending_.front()));
+                            pending_.pop_front();
+                        }
+                    }
+                    live_.input = status;
                 });
                 std::unique_ptr<hevc::Channel> decoder;
                 net::Unit unit;
                 size_t expected = 0;
+                auto damaged = [&](const std::runtime_error &error) {
+                    decoder.reset();
+                    std::lock_guard guard(mutex_);
+                    if (cancelled() || connection != live_.input.connections) return;
+                    ++live_.decodeErrors;
+                    live_.lastError = error.what();
+                    live_.waitingForKey = true;
+                };
+                auto drain = [&] {
+                    if (!decoder) return;
+                    start = Clock::now();
+                    try { decoder->drain(); }
+                    catch (const std::runtime_error &e) { damaged(e); }
+                    decoder.reset();
+                };
                 while (receiver.read(unit, cancelled)) {
-                    if (decoder && unit.number != expected) {
-                        start = Clock::now();
-                        if (!decoder->drain()) break;
+                    if (connection != unit.connection) {
                         decoder.reset();
+                        connection = unit.connection;
+                        lastPreview = {};
                     }
-                    if (!decoder) {
-                        if (!unit.independent) {
+                    if (unit.data.empty()) {
+                        // A boundary ends one stream, never the listener.
+                        drain();
+                        std::lock_guard guard(mutex_);
+                        if (!cancelled() && connection == live_.input.connections) {
+                            live_.ended = true;
+                            live_.waitingForKey = true;
+                            PostMessageW(window_, ready, 0, 0);
+                        }
+                        continue;
+                    }
+                    if (decoder && unit.number != expected) drain();
+                    if (cancelled()) break;
+                    try {
+                        if (unit.independent || (!decoder && parameterSets(unit.data))) {
+                            hevc::Stream first(unit.data.data(), unit.data.size());
+                            if (first.size() != 1 || !first.repeatable())
+                                throw std::runtime_error("Expected one IDR with parameter sets");
+                            if (decoder && !sameFormat(sequence, first.sequence())) drain();
+                            if (!decoder) {
+                                sequence = first.sequence();
+                                backend = preferred;
+                                if (backend.combined() || !backend.supports(sequence.depth, sequence.codec))
+                                    backend = hevc::Backend::FFmpeg;
+                                label = versionLabel(backend);
+                                decoder = hevc::makeChannel(sequence, {1, playbackThreads(backend), backend}, consume);
+                                std::lock_guard guard(mutex_);
+                                if (cancelled()) break;
+                                if (connection != live_.input.connections) continue;
+                                live_.waitingForKey = false;
+                                live_.lastError.clear();
+                            }
+                        }
+                        if (!decoder) {
                             std::lock_guard guard(mutex_);
                             if (cancelled()) break;
-                            ++live_.skipped;
-                            live_.waitingForKey = true;
+                            if (connection == live_.input.connections) {
+                                ++live_.skipped;
+                                live_.waitingForKey = true;
+                            }
                             continue;
                         }
-                        // Only bootstrap/recover on a self-contained IDR. Parse
-                        // dimensions and codec from the actual parameter sets.
-                        hevc::Stream first(unit.data.data(), unit.data.size());
-                        if (first.size() != 1 || !first.repeatable())
-                            throw std::runtime_error("Expected one IDR with parameter sets");
-                        sequence = first.sequence();
-                        if (backend.combined() || !backend.supports(sequence.depth, sequence.codec))
-                            backend = hevc::Backend::FFmpeg;
-                        label = versionLabel(backend);
-                        decoder = hevc::makeChannel(sequence, {1, playbackThreads(backend), backend}, consume);
-                        std::lock_guard guard(mutex_);
-                        if (cancelled()) break;
-                        live_.waitingForKey = false;
+                        expected = size_t(unit.number) + 1;
+                        start = Clock::now();
+                        if (!decoder->push(unit.data.data(), unit.data.size(), unit.number)) break;
+                        // Prevent a bad stream that produces no pictures from
+                        // accumulating unbounded pending frame numbers.
+                        if (decoder->pending() > 64) throw std::runtime_error("No decoder output");
+                    } catch (const std::runtime_error &e) {
+                        damaged(e);
                     }
-                    expected = size_t(unit.number) + 1;
-                    start = Clock::now();
-                    if (!decoder->push(unit.data.data(), unit.data.size(), unit.number)) break;
-                }
-                if (cancelled()) continue;
-                start = Clock::now();
-                if (decoder && !decoder->drain()) continue;
-                if (!cumulative.frames) throw std::runtime_error("No complete independent video frame");
-                std::lock_guard guard(mutex_);
-                if (!cancelled()) {
-                    live_.ended = true;
-                    PostMessageW(window_, ready, 0, 0);
                 }
                 continue;
             }

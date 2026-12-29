@@ -297,7 +297,7 @@ void Player::tickNetwork() {
         waiting = false;
         if (backend != frame->backend) {
             backend = frame->backend;
-            showNotice(L"所选解码器不支持当前码流，本次使用 FFmpeg CPU");
+            showNotice(backend == preferred ? L"已恢复首选解码器" : L"所选解码器不支持当前码流，本次使用 FFmpeg CPU");
         }
     }
     const auto error = playback.error();
@@ -307,9 +307,6 @@ void Player::tickNetwork() {
         if (error.find("FFmpeg") != std::string::npos && !frame) failure = L"无法解码，请检查 FFmpeg 支持和运行库";
         state = S::Failed;
         waiting = false;
-        schedule();
-    } else if (live.ended) {
-        state = S::Ended;
         schedule();
     }
     update();

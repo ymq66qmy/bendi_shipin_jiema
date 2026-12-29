@@ -13,7 +13,7 @@ BEGIN
     EDITTEXT IDC_ADDRESS, 83, 37, 147, 16, ES_AUTOHSCROLL
     LTEXT "监听端口(&P)", -1, 12, 65, 65, 12
     EDITTEXT IDC_PORT, 83, 62, 147, 16, ES_NUMBER | ES_AUTOHSCROLL
-    LTEXT "本机测试用 127.0.0.1，所有网卡用 0.0.0.0。\n先开始采集，再用 stream_send 发送 HVS1 视频流。", -1, 12, 87, 218, 28
+    LTEXT "本机测试用 127.0.0.1，所有网卡用 0.0.0.0。\n支持 HVS1 / HVS2，断流后自动等待重连。", -1, 12, 87, 218, 28
     DEFPUSHBUTTON "开始采集", IDOK, 100, 119, 66, 18
     PUSHBUTTON "取消", IDCANCEL, 172, 119, 58, 18
 END

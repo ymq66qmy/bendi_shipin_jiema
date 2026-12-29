@@ -36,6 +36,7 @@ public:
         : sink_(sink), adapter_(adapter), sequence(s) {}
     Channel(const Channel &) = delete;
     virtual ~Channel() = default;
+    size_t pending() const { return pending_.size(); }
 
     bool push(const uint8_t *data, size_t bytes, size_t index) {
         if (!bytes) throw std::runtime_error("Empty access unit");
