@@ -6,12 +6,15 @@
 #include <malloc.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include "ss_h265dec_api.h"
 #include "ss_video_typedef.h"
 #include "convert_rgb.h"
-#ifdef _MSC_VER
+#ifdef _WIN32 /* MSVC 和 MinGW 都定义 _WIN32；_MSC_VER 只有 MSVC 才有 */
 #include <Windows.h>
 #include <time.h>
+#include <conio.h>
+#include <io.h>
 #else
 #include <time.h>
 #include <sys/time.h>
@@ -29,6 +32,14 @@ static void H265D_Free(UINT32 channel_id, void *ptr)
 
 static void H265D_Log(UINT32 channel_id, IVIDEO_ALG_LOG_LEVEL eLevel, INT8 *p_msg, ...)
 {
+    /* 解码器内部日志：只输出 ERROR 级别，避免刷屏（WARNING/INFO 一般是码流容错提示） */
+    if (eLevel == IVIDEO_ALG_LOG_ERROR && p_msg != NULL) {
+        va_list args;
+        va_start(args, p_msg);
+        fprintf(stderr, "[H265D][ch%u] ", channel_id);
+        vfprintf(stderr, (const char *)p_msg, args);
+        va_end(args);
+    }
 }
 
 static INT32 H265DecLoadAU(UINT8* pStream, UINT32 iStreamLen, UINT32* pFrameLen)
@@ -75,7 +86,7 @@ static INT32 H265DecLoadAU(UINT8* pStream, UINT32 iStreamLen, UINT32* pFrameLen)
 
 static INT64 GetTime_ms(void)
 {
-#ifdef _MSC_VER
+#ifdef _WIN32
     LARGE_INTEGER m_nFreq;
     LARGE_INTEGER m_nTime;
 
@@ -83,8 +94,7 @@ static INT64 GetTime_ms(void)
     QueryPerformanceCounter(&m_nTime);
 
     return m_nTime.QuadPart*1000 / m_nFreq.QuadPart; /* 1000 is a algorithm param */
-
-#elif defined(__GNUC__)
+#else
     struct timeval tv_date;
     gettimeofday(&tv_date, NULL);
     return (INT64)tv_date.tv_sec * 1000 + (INT64)tv_date.tv_usec / 1000; /* 1000 is a algorithm param */
@@ -152,7 +162,7 @@ int main(int argc, char** argv)
 
     IH265DEC_HANDLE hDecoder = NULL;
     IH265D_INIT_PARAM stInitParam = {0};
-    IH265DEC_INARGS stInArgs;
+    IH265DEC_INARGS stInArgs = {0};
     IH265DEC_OUTARGS stOutArgs = {0};
     IVIDEO_ALG_VERSION_STRU stVersion;
 
@@ -229,7 +239,7 @@ int main(int argc, char** argv)
     StartTime = GetTime_ms();
 
     while (!bStreamEnd) {
-        INT32 iNaluLen;
+        UINT32 iNaluLen;
         H265DecLoadAU(pStream, iFileLen, &iNaluLen);
 
         stInArgs.eDecodeMode = iNaluLen > 0 ? IH265D_DECODE : IH265D_DECODE_END;
@@ -277,13 +287,27 @@ int main(int argc, char** argv)
     printf("%d frames\n", iFrameIdx);
     printf("fps: %d\n", iFrameIdx * 1000 / (time+1)); /* 1000 algorithm param */
 
-    // 移除原有的while(1){}; 替换为Windows下低CPU占用的等待逻辑
-    printf("\n解码完成，程序进入等待状态...\n");
-    printf("按任意键退出程序\n");
-    // Windows下静默暂停，等待用户按键，期间CPU占用为0
-    system("pause > nul");
+    // 解码完成后显示线程会把队列中剩余帧按帧率播完，并保持最后一帧。
+    // 关闭显示窗口或在控制台按任意键即可退出；stdin 不是控制台（重定向/自动化运行）时只响应关窗。
+    printf("\n解码完成，关闭显示窗口或按任意键退出程序\n");
+    fflush(stdout);
+    while (is_yuv_window_open()) {
+#ifdef _WIN32
+        DWORD console_mode = 0;
+        if (GetConsoleMode((HANDLE)_get_osfhandle(_fileno(stdin)), &console_mode) && _kbhit()) {
+            break;
+        }
+        Sleep(50); /* 50 : 轮询间隔，CPU占用接近0 */
+#else
+        sleep(1);
+#endif
+    }
 
     exitmain:
+    /* 必须在主线程退出前停止并 join 显示线程，否则线程对象析构时会 std::terminate */
+    cleanup_yuv();
+    print_frame_stat();
+
     if (fpInFile != 0) {
         fclose(fpInFile);
     }

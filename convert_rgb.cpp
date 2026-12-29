@@ -23,7 +23,7 @@ using namespace cv;
 // ========== 核心配置优化：增大队列深度+开放配置 ==========
 static const int MAX_QUEUE_SIZE = 6400;    // 从8→64，适配嵌入式高码率解码（可根据硬件调整）
 static const double DEFAULT_FPS = 20.0;  // 默认帧率，适配你的需求
-static double g_target_fps = DEFAULT_FPS;// 最终使用的帧率（浮点型，保留精度）
+static std::atomic<double> g_target_fps{DEFAULT_FPS};// 最终使用的帧率（浮点型，保留精度）
 static double g_fallback_fps = DEFAULT_FPS;// 兜底帧率（浮点型）
 static std::atomic<bool> g_fps_inited = false; // 帧率是否已初始化
 
@@ -117,7 +117,13 @@ void worker_thread() {
     std::chrono::steady_clock::time_point last_frame_time;
     bool is_first_frame = true;
 
-    while (g_running) {
+    for (;;) {
+        // 用户中途手动关闭了窗口：不再继续显示
+        if (g_window_created && getWindowProperty("YUV Decode (FPS Align)", WND_PROP_VISIBLE) < 1.0) {
+            g_window_created = false;
+            break;
+        }
+
         // 实时更新帧间隔（适配动态修改的帧率）
         frame_interval_us = static_cast<uint64_t>(1000000.0 / g_target_fps);
 
@@ -131,7 +137,7 @@ void worker_thread() {
             return !g_frame_queue.empty() || !g_running;
         });
 
-        if (!g_running) break;
+        if (!g_running && g_frame_queue.empty()) break;
 
         // 1. 有新数据：取出并转换为BGR
         if (has_data && !g_frame_queue.empty()) {
@@ -215,7 +221,7 @@ void worker_thread() {
         }
 
         // 精准帧率控制（整数型微秒，兼容MSVC，无累计误差）
-        if (has_new_frame || (g_has_last_frame && g_display_frame_cnt > 0)) {
+        if (has_new_frame || g_has_last_frame) {
             auto now = std::chrono::steady_clock::now();
             if (is_first_frame) {
                 last_frame_time = now;
@@ -234,18 +240,8 @@ void worker_thread() {
         waitKey(1); // 保证窗口响应
     }
 
-    // 线程退出：保持最后一帧直到手动关闭窗口
-    if (g_has_last_frame && g_window_created) {
-        std::lock_guard<std::mutex> last_frame_lock(g_last_frame_mtx);
-        Mat display_mat;
-        resize(g_last_bgr_frame, display_mat, Size(g_last_bgr_frame.cols/2, g_last_bgr_frame.rows/2), 0, 0, INTER_NEAREST);
-        resizeWindow("YUV Decode (FPS Align)", display_mat.cols, display_mat.rows);
-        imshow("YUV Decode (FPS Align)", display_mat);
-        // 打印最终统计
-        print_frame_stat();
-        printf("[INFO] 视频播放结束，保持最后一帧显示（手动关闭窗口即可）\n");
-
-        waitKey(0);
+    // 正常播放时主循环已保留最后一帧；退出时不再访问已关闭的窗口。
+    if (g_window_created) {
         destroyAllWindows();
         g_window_created = false;
     }
@@ -254,6 +250,20 @@ void worker_thread() {
     std::lock_guard<std::mutex> last_frame_lock(g_last_frame_mtx);
     g_last_bgr_frame.release();
     g_has_last_frame = false;
+}
+
+// ========== 线程入口：线程函数中不能让异常逃逸，否则 std::terminate ==========
+static void worker_thread_entry() {
+    try {
+        worker_thread();
+    } catch (const std::exception& e) {
+        fprintf(stderr, "[ERROR] 显示线程异常退出: %s\n", e.what());
+        fflush(stderr);
+    } catch (...) {
+        fprintf(stderr, "[ERROR] 显示线程异常退出(未知异常)\n");
+    }
+    g_running = false;
+    g_window_created = false;
 }
 
 // ========== 核心转换函数（优化丢帧策略+统计解码帧） ==========
@@ -300,9 +310,11 @@ void yuv_to_rgb(
         g_fps_inited = true;
     }
 
-    if (!g_running) {
+    if (!g_worker_thread.joinable()) {
         g_running = true;
-        g_worker_thread = std::thread(worker_thread);
+        g_worker_thread = std::thread(worker_thread_entry);
+    } else if (!g_running) {
+        return;
     }
 
     // 统计：解码帧+1
@@ -325,13 +337,15 @@ void yuv_to_rgb(
     g_cv.notify_one();
 }
 
+// ========== 查询窗口是否仍然打开 ==========
+int is_yuv_window_open() {
+    // 窗口由显示线程查询；这里也覆盖线程已启动、窗口尚未创建的阶段。
+    return g_running ? 1 : 0;
+}
+
 // ========== 手动关闭窗口接口 ==========
 void close_yuv_window() {
-    if (g_window_created) {
-        destroyAllWindows();
-        g_window_created = false;
-        printf("[INFO] 已手动关闭显示窗口\n");
-    }
+    cleanup_yuv();
 }
 
 // ========== 清理函数（保留最后一帧逻辑） ==========

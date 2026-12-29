@@ -1,14 +1,21 @@
-# H.264 / H.265 解码器与播放器
+# 上位机解码本地文件解码程序
+
+`bendi_shipin_jiema` 提供 Windows x64 本地视频播放器和命令行解码测速工具。首次使用请先按[构建和验证](#构建和验证)生成可执行文件。
 
 Windows x64 播放器按 Annex B 码流中的参数集自动识别 H.264 / AVC 和 H.265 / HEVC，支持 8/10 位 YUV 4:2:0。可以打开或拖入 `.h264`、`.avc`、`.264`、`.h265`、`.hevc`、`.265` 文件。源文件会整体读入内存。MP4、MKV 等容器需先提取视频流。
 
 海思 SDK 只支持 H.265。首选海思时打开 H.264，播放器会临时切换到 FFmpeg CPU，将海思选项置灰，按 D 也会跳过它。下次打开 H.265 会恢复海思。如果手动选择其他解码器，播放器会记住新选择。H.264 硬件解码需要显卡报告 D3D11 H.264 8 位支持，10 位 H.264 使用 FFmpeg CPU。纯海思构建只支持 H.265。
 
-[本机测速与历史版本比较](BENCHMARK.md)
+## 项目说明
+
+- [性能测试与历史版本比较](BENCHMARK.md) · [分支、标签与旧版代码](BRANCHES.md)
+- [海思与 FFmpeg 解码库、运行文件及版本来源](Windows/README.md)
+- [1080p、1440p、2160p 单路和 16 路解码测试](docs/multistream.md)
+- [720p 播放器测速复查](docs/test-720p-speed.md) · [持续解码时的 CPU 功耗和频率](docs/test-720p-power.md)
 
 ## 播放器
 
-双击 `build-release/player.exe`，点“选择文件”或把视频拖进窗口。也可以在命令行执行 `.\build-release\player.exe -i .\test.h265`。原来的 `msvcexplme.exe -i 文件名` 仍可用。
+双击 `build-release/player.exe`，点“打开文件”或把视频拖进窗口。也可以在命令行执行 `.\build-release\player.exe -i .\test.h265`。原来的 `msvcexplme.exe -i 文件名` 仍可用。
 
 | 操作 | 快捷键或鼠标 |
 | --- | --- |
@@ -49,7 +56,7 @@ GPU 模式通过 [FFmpeg D3D11VA](https://ffmpeg.org/ffmpeg.html#Advanced-Video-
 ### 播放帧率
 
 - **固定帧率** 默认 25 fps。点击预设值可直接切换，也可以用选择框内的 − / + 在 1 到 240 fps 之间逐帧调整。23.976、29.97 和 59.94 使用分母为 1001 的精确帧率。
-- **码流帧率** 自动使用 H.265 参数集中的有效帧率。优先读取 SPS 的 VUI 时间信息，其次读取 VPS。没有有效值时，媒体信息显示码流帧率“未知”，播放器按 25 fps 播放。切回固定模式时保留之前的手动值。
+- **码流帧率** 使用码流中的有效帧率。H.265 优先读取 SPS 的 VUI 时间信息，其次读取 VPS。没有有效值时，媒体信息显示码流帧率“未知”，播放器按 25 fps 播放。切回固定模式时保留之前的手动值。
 
 打开选择框后，按 ↑ 选择固定模式，按 ↓ 选择码流模式，按 ← / → 微调固定值，按 Esc 收起。切换时保留当前帧、播放状态和倍速，并按所选帧率重新计算时长、进度条时间和前后 5 秒的跳转距离。倍速单独生效，例如 25 fps 在 2× 下每秒推进 50 帧。换文件时沿用所选模式，重启后倍速恢复为 1×。
 
@@ -69,9 +76,10 @@ GPU 测速为每块选中的显卡创建一个 D3D11VA 会话，计入设备创�
 
 ## 构建和验证
 
-在装有 CMake 3.28+ 和 MinGW-w64 的 PowerShell 中执行。
+在 Windows x64 上安装 Git LFS、CMake 3.28+ 和 MinGW-w64，确保 PowerShell 可以找到 `g++` 和 `mingw32-make`。在克隆的仓库根目录执行下列命令。GPU 与混合模式需要兼容的硬件和驱动。
 
 ```powershell
+git lfs pull --include="test.h265"
 cmake --preset mingw-release -DWITH_FFMPEG=ON
 cmake --build --preset mingw-release -j 4
 ctest --test-dir build-release --output-on-failure
@@ -85,13 +93,21 @@ ctest --test-dir build-release --output-on-failure
 .\build-release\decoder.exe --decoder hybrid --adapter 0 -i .\test.h265 --verify
 ```
 
+### 测试视频与运行文件
+
+GitHub 仅提供 [test.h265](test.h265)，分辨率 1280×720，共 1648 帧，文件大小 17,187,825 字节。此文件使用 Git LFS。安装 Git LFS 后执行 `git lfs pull` 即可获取原始码流。历史分支的测试也可以使用这份样片。
+
+其余视频只保存在测试机。放入 `record.h265`、`bigbuckbunny_480x272.h265`、`111.h265` 和 `tests/avc-sample.264` 后重新配置 CMake，可运行额外的分辨率、异常输入与 H.264 测试。`samples/` 中的扩展样片用于性能评估。
+
+独立运行时将 `player.exe`、`decoder.exe`、同目录下的 DLL 和 `ffmpeg/` 一起复制到同一目录，例如 `dist/`。发布目录和构建缓存均不随源码分发。
+
 ### 海思 SDK
 
 默认目录为 `Windows/10bit_version`。程序通过 `SS_H265D_GetVersion` 读取运行库版本，仓库内的 Windows x64 DLL 返回 `H265Dec 3.0.0.3 (2025-4-2)`。取得新版兼容 SDK 后，可在配置命令中添加 `-DHISI_SDK=D:/HiSi/10bit_version`，使用同一套 `include` 头文件和 `Library/x64/dll` 下的 `SS_H265dec_Win64D.lib` 与 `.dll`。重新构建后运行 `decoder.exe --version` 并执行上述测试。原始 `main.c`、`convert_rgb.*` 和纯海思版本的 Git 标签 `最高效的解码器` 均保留。
 
 ### 可选的 FFmpeg
 
-首次启用时，CMake 下载固定版本的 Windows x64 LGPL 共享库，并校验 SHA-256。离线配置可添加 `-DFFMPEG_ROOT=D:/ffmpeg`，指向包含 `include`、`bin` 的共享库开发包。部署时保留 exe 同目录的 DLL 和 `ffmpeg` 子目录。只有选中 FFmpeg 时才会加载它，缺少该目录时仍可使用海思。
+仓库包含 Windows x64 的 FFmpeg 导入库和开发头文件。首次启用 FFmpeg 时，CMake 自动下载并校验固定版本的共享库，缓存到 `build-ffmpeg/`。自备开发包可用 `-DFFMPEG_ROOT=D:/ffmpeg` 指向含 `include` 和 `bin` 的目录，也可将配套 DLL 放入 `Windows/ffmpeg/bin/` 后运行 `cmake --fresh --preset mingw-release`。部署时保留 exe 同目录的 DLL 和 `ffmpeg` 子目录。只有选中 FFmpeg 时才会加载它，缺少该目录时仍可使用海思。
 
 只构建海思版可在配置时改用 `-DWITH_FFMPEG=OFF`，无需下载 FFmpeg，播放器会隐藏切换按钮。
 
