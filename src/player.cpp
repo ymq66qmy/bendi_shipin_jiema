@@ -7,6 +7,7 @@
 #include <objidl.h>
 #include <gdiplus.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <windowsx.h>
 
 using A = Action;
@@ -34,6 +35,10 @@ Box Layout::bounds(A a) const {
         case A::DecoderPanel: return {panelX, 56, 370, gpuTop - 48 + int(std::max<size_t>(1, gpuRows())) * 54};
         case A::Open:     return {w - 256, 14, 112, 36};
         case A::Network:  return {w - 380, 14, 112, 36};
+        case A::SaveRaw:  return {w - 418, h - bottom + 10, 150, 35};
+        case A::SaveStream: return {w - 260, h - bottom + 10, 150, 35};
+        case A::Folder:   return {w - 102, h - bottom + 10, 78, 35};
+        case A::Replay:   return {w - 144, h - bottom + 10, 120, 35};
         case A::Info:     return {w - 132, 14, 108, 36};
         case A::Measure:  return {w - 122, top + 73 + 7 * infoGap(), 102, 28};
         case A::Select:   return {c - 78, middle() + 65, 156, 44};
@@ -51,6 +56,13 @@ Box Layout::bounds(A a) const {
 }
 
 Player::Player(HWND window) : hwnd(window), playback(window) {
+    PWSTR videos = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, KF_FLAG_DONT_VERIFY, nullptr, &videos))) {
+        directory = std::filesystem::path(videos) / L"播放器采集";
+        CoTaskMemFree(videos);
+    } else {
+        directory = std::filesystem::current_path() / L"播放器采集";
+    }
     dpi = GetDpiForWindow(hwnd) / 96.0;
     DragAcceptFiles(hwnd, TRUE);
 }
@@ -76,6 +88,10 @@ A Player::hit(int x, int y) const {
     auto l = layout();
     if (l.bounds(A::Network).contains(x, y)) return A::Network;
     if (network) {
+        if (replaying() && l.bounds(A::Replay).contains(x, y)) return A::Replay;
+        if (recorder && state == S::Playing)
+            for (A a : {A::SaveRaw, A::SaveStream, A::Folder})
+                if (l.bounds(a).contains(x, y)) return a;
         for (A a : {A::Open, A::Full, A::Info})
             if ((a != A::Info || frame) && l.bounds(a).contains(x, y)) return a;
         return A::None;
@@ -119,7 +135,7 @@ size_t Player::position(int x) const {
 
 void Player::title() const {
     std::wstring caption = L"视频播放器";
-    if (network) caption = endpoint.label() + L"  —  " + caption;
+    if (network) caption = (replaying() ? L"原始数据回放" : endpoint.label()) + L"  —  " + caption;
     if (!path.empty()) caption = path.filename().wstring() + L"  —  " + caption;
     SetWindowTextW(hwnd, caption.c_str());
 }
@@ -132,8 +148,11 @@ void Player::requestFrame(bool reopen, bool measure) {
     playback.request(path, target, reopen, backend, measure);
 }
 
-void Player::open(const std::filesystem::path &file) {
+void Player::open(const std::filesystem::path &file, bool raw) {
     if (file.empty()) return;
+    if (raw || !_wcsicmp(file.extension().c_str(), L".vraw")) return startNetwork(file);
+    recorder.reset();
+    saving = {};
     network = false;
     path = file;
     backend = preferred;
@@ -205,21 +224,53 @@ void Player::choose() {
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
 #ifdef WITH_FFMPEG
-    ofn.lpstrFilter = L"H.264 / H.265 / AV1\0*.h264;*.avc;*.264;*.h265;*.hevc;*.265;*.ivf;*.obu;*.av1\0AV1 (IVF / OBU)\0*.ivf;*.obu;*.av1\0所有文件\0*.*\0";
+    ofn.lpstrFilter = L"所有支持的文件\0*.vraw;*.h264;*.avc;*.264;*.h265;*.hevc;*.265;*.ivf;*.obu;*.av1\0"
+                      L"原始数据（TCP / UDP）\0*.vraw\0纯码流（H.264 / H.265 / AV1）\0*.h264;*.avc;*.264;*.h265;*.hevc;*.265;*.obu;*.av1\0"
+                      L"AV1 (IVF / OBU)\0*.ivf;*.obu;*.av1\0所有文件\0*.*\0";
 #else
-    ofn.lpstrFilter = L"H.265 / HEVC 视频\0*.h265;*.hevc;*.265\0所有文件\0*.*\0";
+    ofn.lpstrFilter = L"所有支持的文件\0*.vraw;*.h265;*.hevc;*.265\0原始数据（TCP / UDP）\0*.vraw\0"
+                      L"纯码流（H.265）\0*.h265;*.hevc;*.265\0所有文件\0*.*\0";
 #endif
     ofn.lpstrFile = file;
     ofn.nMaxFile = std::size(file);
-    ofn.lpstrTitle = L"打开视频";
+    ofn.lpstrTitle = L"打开原始数据或纯码流";
+    if (network) ofn.lpstrInitialDir = directory.c_str();
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
-    if (GetOpenFileNameW(&ofn)) open(file);
+    if (GetOpenFileNameW(&ofn)) open(file, ofn.nFilterIndex == 2);
+}
+
+struct CaptureSetup {
+    net::Endpoint endpoint;
+    std::filesystem::path directory;
+    bool raw = false, stream = false;
+};
+
+static void chooseFolder(HWND dialog) {
+    IFileOpenDialog *picker = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&picker)))) {
+        MessageBoxW(dialog, L"无法打开选择器，请直接填写保存目录。", L"保存目录", MB_ICONWARNING);
+        return;
+    }
+    picker->SetOptions(FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+    picker->SetTitle(L"选择采集数据保存目录");
+    IShellItem *folder = nullptr;
+    if (SUCCEEDED(picker->Show(dialog)) && SUCCEEDED(picker->GetResult(&folder))) {
+        PWSTR name = nullptr;
+        if (SUCCEEDED(folder->GetDisplayName(SIGDN_FILESYSPATH, &name))) {
+            SetDlgItemTextW(dialog, IDC_SAVE_DIR, name);
+            CoTaskMemFree(name);
+        }
+        folder->Release();
+    }
+    picker->Release();
 }
 
 static INT_PTR CALLBACK networkDialog(HWND dialog, UINT msg, WPARAM key, LPARAM data) {
     if (msg == WM_INITDIALOG) {
         SetWindowLongPtrW(dialog, DWLP_USER, data);
-        const auto &ep = *reinterpret_cast<const net::Endpoint *>(data);
+        const auto &setup = *reinterpret_cast<const CaptureSetup *>(data);
+        const auto &ep = setup.endpoint;
+        SetDlgItemTextW(dialog, IDC_SAVE_DIR, setup.directory.c_str());
         for (const auto *name : {L"TCP  ·  监听连接", L"UDP  ·  接收数据报"})
             SendDlgItemMessageW(dialog, IDC_PROTOCOL, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
         SendDlgItemMessageW(dialog, IDC_PROTOCOL, CB_SETCURSEL, ep.udp, 0);
@@ -228,6 +279,10 @@ static INT_PTR CALLBACK networkDialog(HWND dialog, UINT msg, WPARAM key, LPARAM 
         return TRUE;
     }
     if (msg != WM_COMMAND) return FALSE;
+    if (LOWORD(key) == IDC_PICK_DIR) {
+        chooseFolder(dialog);
+        return TRUE;
+    }
     if (LOWORD(key) == IDCANCEL) {
         EndDialog(dialog, IDCANCEL);
         return TRUE;
@@ -241,7 +296,17 @@ static INT_PTR CALLBACK networkDialog(HWND dialog, UINT msg, WPARAM key, LPARAM 
                     L"检查采集设置", MB_OK | MB_ICONWARNING);
         return TRUE;
     }
-    auto &ep = *reinterpret_cast<net::Endpoint *>(GetWindowLongPtrW(dialog, DWLP_USER));
+    auto &setup = *reinterpret_cast<CaptureSetup *>(GetWindowLongPtrW(dialog, DWLP_USER));
+    wchar_t directory[32768]{};
+    GetDlgItemTextW(dialog, IDC_SAVE_DIR, directory, int(std::size(directory)));
+    setup.raw = IsDlgButtonChecked(dialog, IDC_SAVE_RAW) == BST_CHECKED;
+    setup.stream = IsDlgButtonChecked(dialog, IDC_SAVE_STREAM) == BST_CHECKED;
+    if ((directory[0] || setup.raw || setup.stream) && !std::filesystem::path(directory).is_absolute()) {
+        MessageBoxW(dialog, L"请填写完整的保存目录。", L"检查采集设置", MB_ICONWARNING);
+        return TRUE;
+    }
+    if (directory[0]) setup.directory = directory;
+    auto &ep = setup.endpoint;
     ep.udp = SendDlgItemMessageW(dialog, IDC_PROTOCOL, CB_GETCURSEL, 0, 0) == 1;
     ep.address = ip;
     ep.port = uint16_t(port);
@@ -250,14 +315,34 @@ static INT_PTR CALLBACK networkDialog(HWND dialog, UINT msg, WPARAM key, LPARAM 
 }
 
 void Player::chooseNetwork() {
+    CaptureSetup setup{endpoint, directory};
     const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_NETWORK),
-                                        hwnd, networkDialog, reinterpret_cast<LPARAM>(&endpoint));
+                                        hwnd, networkDialog, reinterpret_cast<LPARAM>(&setup));
     if (result == -1) showNotice(L"无法打开网口采集设置");
     if (result != IDOK) return;
-    path.clear();
+    endpoint = setup.endpoint;
+    directory = setup.directory;
+    try {
+        recorder = std::make_shared<video::Recorder>(directory, endpoint.udp);
+    } catch (const std::exception &) {
+        showNotice(L"无法启动保存线程");
+        return;
+    }
+    recorder->set(setup.raw, setup.stream);
+    saving = recorder->status();
+    startNetwork();
+}
+
+void Player::startNetwork(const std::filesystem::path &recording) {
+    path = recording;
+    if (!path.empty()) {
+        recorder.reset();
+        saving = {};
+    }
     frame.reset();
     network = true;
     live = {};
+    live.replay = replaying();
     state = S::Playing;
     waiting = true;
     measuring = measureFailed = dragging = decoderMenu = fpsMenu = false;
@@ -270,7 +355,8 @@ void Player::chooseNetwork() {
         backend = hevc::Backend::FFmpeg;
         showNotice(L"网口采集使用单通道，本次使用 FFmpeg CPU");
     }
-    playback.listen(endpoint, backend);
+    if (replaying()) playback.replay(path, backend);
+    else playback.listen(endpoint, backend, net::defaultProtocol, recorder);
     title();
     schedule();
     update();
@@ -278,6 +364,9 @@ void Player::chooseNetwork() {
 
 void Player::stopNetwork() {
     playback.stop();
+    recorder.reset();
+    saving = {};
+    path.clear();
     network = waiting = false;
     state = S::Empty;
     backend = preferred;
@@ -293,6 +382,11 @@ void Player::stopNetwork() {
 void Player::tickNetwork() {
     if (state != S::Playing) return;
     live = playback.liveStatus();
+    if (recorder) {
+        auto status = recorder->status();
+        if (!status.error.empty() && status.error != saving.error) showNotice(status.error.c_str());
+        saving = std::move(status);
+    }
     lastSecond = playback.lastSecond();
     if (playback.take(frame)) {
         waiting = false;
@@ -305,8 +399,13 @@ void Player::tickNetwork() {
     if (!error.empty()) {
         failure = L"采集失败  ·  " + std::wstring(error.begin(), error.end());
         if (error.find("bind failed") == 0) failure = L"监听失败，请检查本机地址和端口占用";
+        if (replaying()) failure = L"无法回放，请检查原始数据文件是否完整";
         if (error.find("FFmpeg") != std::string::npos && !frame) failure = L"无法解码，请检查 FFmpeg 支持和运行库";
         state = S::Failed;
+        waiting = false;
+        schedule();
+    } else if (live.finished) {
+        state = S::Ended;
         waiting = false;
         schedule();
     }
@@ -433,10 +532,27 @@ void Player::toggleFull() {
 
 void Player::invoke(A a) {
     if (a == A::Network) {
+        if (replaying()) return stopNetwork();
         if (network && state == S::Playing) return stopNetwork();
         return chooseNetwork();
     }
     if (network) {
+        if (replaying() && (a == A::Replay || (a == A::Play && state == S::Ended)))
+            return startNetwork(path);
+        if (recorder && a == A::Folder) {
+            std::error_code ec;
+            std::filesystem::create_directories(directory, ec);
+            if (ec || INT_PTR(ShellExecuteW(hwnd, L"open", directory.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+                showNotice(L"无法打开保存目录，请检查路径和权限");
+            return;
+        }
+        if (recorder && state == S::Playing && (a == A::SaveRaw || a == A::SaveStream)) {
+            const auto current = recorder->status();
+            recorder->set(current.raw != (a == A::SaveRaw), current.stream != (a == A::SaveStream));
+            saving = recorder->status();
+            update();
+            return;
+        }
         if (a == A::Stop) return stopNetwork();
         if (a != A::Open && a != A::Info && a != A::Full) return;
     }
@@ -696,7 +812,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     Gdiplus::GdiplusStartupInput startup;
     ULONG_PTR token{};
     if (Gdiplus::GdiplusStartup(&token, &startup, nullptr) != Gdiplus::Ok) return 1;
+    const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     const int result = run(instance, show);
+    if (SUCCEEDED(com)) CoUninitialize();
     Gdiplus::GdiplusShutdown(token);
     return result;
 }

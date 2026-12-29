@@ -51,6 +51,10 @@ class HvsParser final : public ProtocolParser {
 public:
     explicit HvsParser(FrameEvents &sink) : output(sink) {}
 
+    void endOfInput() override {
+        if (peer) closeSource(!assembler->ending(), false);
+    }
+
     bool stream(const ReadBytes &read) override {
         std::optional<uint32_t> session, expected;
         auto activity = Clock::now();

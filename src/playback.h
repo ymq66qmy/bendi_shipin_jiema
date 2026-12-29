@@ -20,6 +20,7 @@ struct LiveStatus {
     size_t decoded = 0, skipped = 0, decodeErrors = 0, previewSkipped = 0;
     std::string lastError;
     bool waitingForKey = true, ended = false;
+    bool replay = false, finished = false;
 };
 
 // Wall time determines which sample a frame belongs to, but only active
@@ -59,6 +60,9 @@ public:
     void request(const std::filesystem::path &path, size_t target, bool reopen = false,
                  hevc::Backend backend = hevc::Backend::HiSi, bool measure = false);
     void listen(const net::Endpoint &local, hevc::Backend backend = hevc::Backend::HiSi,
+                net::ProtocolFactory protocol = net::defaultProtocol,
+                std::shared_ptr<net::CaptureObserver> observer = {});
+    void replay(const std::filesystem::path &path, hevc::Backend backend = hevc::Backend::HiSi,
                 net::ProtocolFactory protocol = net::defaultProtocol);
     void stop();
     LiveStatus liveStatus();
@@ -68,6 +72,8 @@ public:
     std::string error(bool *retryOnCpu = nullptr);
 
 private:
+    void startInput(net::Input input, hevc::Backend backend, net::ProtocolFactory protocol,
+                    std::shared_ptr<net::CaptureObserver> observer);
     void resetRequest();
     void run();
 
@@ -77,7 +83,8 @@ private:
     std::mutex mutex_;
     std::condition_variable changed_;
     std::filesystem::path path_;
-    std::optional<net::Endpoint> local_;
+    std::optional<net::Input> local_;
+    std::shared_ptr<net::CaptureObserver> observer_;
     LiveStatus live_;
     size_t target_ = 0;
     hevc::Backend backend_ = hevc::Backend::HiSi;

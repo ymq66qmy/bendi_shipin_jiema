@@ -27,6 +27,12 @@ TCP / UDP        →  net::capture
 | playback / player | `playback.cpp`、`player.cpp`、`view.cpp` | 任务切换、状态、帧交接和用户界面 |
 | video_sender | `sender.cpp`、`stream_send.cpp` | 命令行测试发送端，独立于播放器的接收库 |
 
+## 网络保存和文件回放
+
+- `network.cpp` 的套接字读操作先将原始字节交给 `CaptureObserver::received`，再交给协议解析器。解析器输出的帧由 `Receiver::enqueue` 在进入实时环形队列前交给 `CaptureObserver::parsed`。两处都只在保存启用时复制数据。写盘代码在 `recording.cpp`，与解码线程和 UI 分离。
+- `Playback::listen` 与 `Playback::replay` 走同一条 `Receiver → ProtocolFactory → FrameEvents → LiveDecoder → ImageOutput` 路径。`raw_file.cpp` 仅还原传输事件，TCP 提供同一套 `ReadBytes` 接口，UDP 重放来源、报文和计时。文件结束时解析器可用 `endOfInput()` 排空未完成的重排窗口。替换协议时，两种入口传同一个工厂即可。`tests/pipeline_test.cpp` 用自定义的三字节包头验证这一点。
+- VRAW v1 的 8 字节文件头依次是 ASCII `VRAW`、版本 1、UDP 标志（TCP 为 0，UDP 为 1）和两个保留字节。每条记录头 24 字节，依次为相对微秒数（8）、负载字节数（4）、IPv4（4）、端口（2）、事件（1）、保留（5），其后为原始字节。来源地址和端口保持网络字节序，其余数字为小端。事件 1 表示可以开始解析的 TCP 块，2 为续块，3 为 TCP 连接结束，4 为完整 UDP 报文，5 为重新绑定。无 HVS 专用字段。
+
 ## 换协议时改哪里
 
 1. 实现 `net::ProtocolParser`。构造时接收 `net::FrameEvents &`，所有状态归当前监听器所有。协议模块可以依赖标准库和 `parser.h`，无需包含 Winsock、FFmpeg、海思或窗口头文件。

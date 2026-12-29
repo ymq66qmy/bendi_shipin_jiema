@@ -1,11 +1,12 @@
 #pragma once
 #include "playback.h"
+#include "recording.h"
 #include "settings.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
 
-enum class Action { None, Open, Network, Select, Decoder, DecoderPanel, HiSi, FFmpeg, FFmpegPlain, Info, Measure, Timeline, Stop, Back, Play, Forward,
+enum class Action { None, Open, Network, SaveRaw, SaveStream, Folder, Replay, Select, Decoder, DecoderPanel, HiSi, FFmpeg, FFmpegPlain, Info, Measure, Timeline, Stop, Back, Play, Forward,
                     Slower, Rate, Faster, Full, Fps, FpsPanel, FixedFps, SourceFps, FpsDown, FpsUp,
                     FirstPreset, LastPreset = FirstPreset + PlaybackFps::presets.size() - 1, FirstGpu };
 constexpr Action presetAction(size_t i) { return Action(int(Action::FirstPreset) + i); }
@@ -61,7 +62,7 @@ private:
 class Player {
 public:
     explicit Player(HWND window);
-    void open(const std::filesystem::path &path);
+    void open(const std::filesystem::path &path, bool raw = false);
     LRESULT handle(UINT message, WPARAM key, LPARAM data);
 
 private:
@@ -73,7 +74,11 @@ private:
     std::filesystem::path path;
     net::Endpoint endpoint;
     LiveStatus live;
+    std::filesystem::path directory;
+    std::shared_ptr<video::Recorder> recorder;
+    video::SaveStatus saving;
     bool network = false;
+    bool replaying() const { return network && !path.empty(); }
     std::unique_ptr<Surface> frame;
     DecodeSample lastSecond;
     bool measuring = false, measureFailed = false;
@@ -109,6 +114,7 @@ private:
     void update() const { InvalidateRect(hwnd, nullptr, FALSE); }
     void choose();
     void chooseNetwork();
+    void startNetwork(const std::filesystem::path &recording = {});
     void stopNetwork();
     void tickNetwork();
     void requestFrame(bool reopen = false, bool measure = false);

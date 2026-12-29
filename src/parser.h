@@ -35,6 +35,8 @@ public:
     // Datagram bytes are borrowed only until this call returns.
     virtual void datagram(Peer peer, const uint8_t *data, size_t size, Time now) = 0;
     virtual void tick(Time now) = 0;
+    // Flush pending datagrams when a finite capture ends without an end packet.
+    virtual void endOfInput() {}
 };
 using ProtocolFactory = std::function<std::unique_ptr<ProtocolParser>(FrameEvents &)>;
 // Defined by the protocol module chosen at link time. Callers may override it per listener.

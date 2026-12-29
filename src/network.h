@@ -20,7 +20,8 @@ struct Status {
 class Receiver final : private FrameEvents {
 public:
     using Progress = std::function<void(const Status &)>;
-    Receiver(Endpoint local, Progress progress, ProtocolFactory factory = defaultProtocol);
+    Receiver(Input input, Progress progress, ProtocolFactory factory = defaultProtocol,
+             CaptureObserver *observer = nullptr);
     ~Receiver();
     // Empty data marks the end of one connection. False means cancellation.
     bool read(Unit &unit, const std::function<bool()> &cancelled);
@@ -32,6 +33,7 @@ private:
     FrameBuffer queue_;
     Status status_;
     Progress progress_;
+    CaptureObserver *observer_;
     bool boundary_ = false;
     bool done_ = false;
     std::exception_ptr error_;

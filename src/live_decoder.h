@@ -1,11 +1,15 @@
 #pragma once
 #include "channel.h"
 #include "video_frame.h"
+#include <optional>
 
 namespace video {
 // Neither the recovery state machine nor the channel needs to know the
 // transport, packet layout, buffering policy, UI window or rendering API.
 enum class LiveEvent { Started, Skipped, Damaged, Ended };
+
+// Use the same random-access checks for new decoder channels and saved streams.
+std::optional<hevc::Sequence> independentSequence(const EncodedFrame &frame, bool searching);
 
 class LiveDecoder {
     const hevc::Backend preferred_;

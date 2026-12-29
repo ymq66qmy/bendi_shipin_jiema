@@ -29,6 +29,12 @@ Text fpsText(double fps) {
 
 Text reception(const LiveStatus &live) {
     const auto &in = live.input;
+    if (live.replay) {
+        if (live.finished) return live.decoded ? L"原始数据回放结束" : L"回放结束，未解出画面";
+        if (!in.connected) return L"读取原始数据…";
+        if (live.waitingForKey || in.waitingAfterDrop) return L"回放中，等待独立关键帧";
+        return L"原始数据回放中";
+    }
     if (!in.port) return L"正在启动…";
     if (in.rebinding) return L"网口不可用，正在重新监听";
     if (!in.connections) return L"正在监听";
@@ -173,9 +179,9 @@ struct Canvas {
         label(waiting ? L"正在读取视频…" : error.empty() ? L"拖放视频到这里" : error,
               {0, y - 4, l.w, 36}, 21, paper, StringAlignmentCenter, true);
 #ifdef WITH_FFMPEG
-        label(error.empty() ? L"自动识别 H.264 / H.265 / AV1" : L"请选择 H.264 / H.265 裸码流或 AV1 IVF / OBU",
+        label(error.empty() ? L"原始数据 .vraw   ·   H.264 / H.265 / AV1 码流" : L"请选择原始数据 .vraw、H.264 / H.265 裸码流或 AV1 IVF / OBU",
 #else
-        label(error.empty() ? L"支持 H.265 裸码流  ·  .h265   .hevc   .265" : L"请选择包含完整参数集和图像帧的 H.265 裸码流",
+        label(error.empty() ? L"原始数据 .vraw   ·   H.265 裸码流" : L"请选择包含完整参数集和图像帧的 H.265 裸码流",
 #endif
               {0, y + 30, l.w, 24}, 14, secondary, StringAlignmentCenter);
         if (!waiting) {
@@ -202,6 +208,7 @@ struct Canvas {
         label(L"视频参数", {x + 18, y, 100, 28}, 15, paper, StringAlignmentNear, true);
         Text status = state == S::Ended ? L"已结束" : state == S::Paused ? L"已暂停" :
                       state == S::Stopped ? L"已停止" : state == S::Failed ? L"已中断" :
+                      live && live->replay ? L"回放中" :
                       live ? (!live->input.connected ? L"监听中" : live->input.stalled ? L"停顿中" :
                               live->waitingForKey || live->input.waitingAfterDrop ? L"同步中" : L"采集中") : L"播放中";
         dot(l.w - 77, y + 14, 3, accent);
@@ -267,15 +274,38 @@ struct Canvas {
     }
 
     void networkBar(const Layout &l, const net::Endpoint &ep, const LiveStatus &live, State state,
-                    const Text &error) {
+                    const Text &error, const video::SaveStatus &saving, A hot) {
         const auto &input = live.input;
         const int y = l.h - l.bottom;
-        const Color ink = state == S::Failed || input.interrupted || input.stalled || !live.lastError.empty()
+        const Color ink = state == S::Failed || !saving.error.empty() || input.interrupted || input.stalled || !live.lastError.empty()
                           ? Color(255, 161, 126) : accent;
-        const Text status = !error.empty() ? error : reception(live);
+        const Text status = !error.empty() ? error : !saving.error.empty() ? saving.error : reception(live);
         dot(32, y + 28, 4, ink);
-        label(status, {44, y + 11, l.w - 340, 34}, 15, ink, StringAlignmentNear, true);
-        label(ep.label(), {l.w - 304, y + 11, 274, 34}, 15, paper, StringAlignmentFar, true, true);
+        const bool address = !live.replay && l.w >= 1000 && saving.error.empty() && error.empty();
+        const int right = live.replay ? l.bounds(A::Replay).x : l.bounds(A::SaveRaw).x;
+        label(status, {44, y + 11, right - 60 - (address ? 235 : 0), 34}, 15, ink, StringAlignmentNear, true);
+        if (address) label(ep.label(), {right - 245, y + 11, 224, 34}, 14, secondary, StringAlignmentFar, true, true);
+        if (live.replay) {
+            auto b = l.bounds(A::Replay);
+            box(b, hot == A::Replay ? border : active, 8);
+            label(L"重新播放", b, 14, accent, StringAlignmentCenter, true);
+        } else if (state == S::Playing) {
+            auto toggle = [&](A a, bool on, const Text &text) {
+                const auto b = l.bounds(a);
+                const Color color = on ? Color(255, 168, 139) : paper;
+                box(b, hot == a ? border : on ? Color(72, 44, 43) : active, 8);
+                if (on) box({b.x + 13, b.y + 13, 9, 9}, color, 2);
+                else dot(b.x + 17, b.y + 18, 5, accent);
+                label(text, {b.x + 27, b.y, b.w - 32, b.h}, 14, color, StringAlignmentCenter, true);
+            };
+            toggle(A::SaveRaw, saving.raw, saving.raw ? L"原始数据保存中" : L"保存原始数据");
+            toggle(A::SaveStream, saving.stream, saving.stream ?
+                   (saving.waitingForKey ? L"等待关键帧" : L"纯码流保存中") : L"保存纯码流");
+            const auto b = l.bounds(A::Folder);
+            box(b, hot == A::Folder ? border : panel, 8);
+            folder(b.x + 16, b.y + 18, secondary);
+            label(L"目录", {b.x + 32, b.y, 44, b.h}, 14, paper);
+        }
         box({26, y + 53, l.w - 52, 1}, border);
         const int step = (l.w - 100) / 5;
         auto metric = [&](int i, const Text &name, size_t value) {
@@ -429,11 +459,12 @@ void Player::paint(HDC output) {
         auto hot = [&](A a) { return hover == a || pressed == a; };
         if (!frame && network) {
             const int y = l.middle();
-            c.label(endpoint.label(), {0, y - 54, l.w, 40}, 24, accent, StringAlignmentCenter, true);
+            c.label(replaying() ? L"原始数据回放" : endpoint.label(), {0, y - 54, l.w, 40}, 24, accent, StringAlignmentCenter, true);
             const Text hint = !failure.empty() ? failure : live.input.connections || !live.input.port ? reception(live) :
                 endpoint.udp ? L"等待 UDP 视频数据…" : L"等待 TCP 推流端连接…";
             c.label(hint, {20, y, l.w - 40, 32}, 17, paper, StringAlignmentCenter);
-            c.label(failure.empty() ? L"请在发送端选择相同的传输协议和端口" : L"点击“网口采集”重新设置",
+            c.label(replaying() ? path.filename().wstring() :
+                    failure.empty() ? L"请在发送端选择相同的传输协议和端口" : L"点击“网口采集”重新设置",
                     {0, y + 40, l.w, 24}, 14, secondary, StringAlignmentCenter);
         } else if (!frame) c.splash(l, waiting, failure, hot(A::Select));
         if (showInfo) {
@@ -453,7 +484,7 @@ void Player::paint(HDC output) {
         c.play(41, 32, 10, dark);
         c.label(L"视频播放器", {66, 0, 124, l.top}, 17, paper, StringAlignmentNear, true);
         const auto capture = l.bounds(A::Network);
-        const bool receiving = network && state == S::Playing;
+        const bool receiving = network && (state == S::Playing || replaying());
         const auto ink = receiving ? Color(255, 172, 136) : accent;
         c.box(capture, hot(A::Network) ? border : receiving ? Color(64, 44, 43) : active, 8);
         const int nx = capture.x + 21;
@@ -465,7 +496,7 @@ void Player::paint(HDC output) {
             c.dot(nx - 7, 38, 3, ink);
             c.dot(nx + 7, 38, 3, ink);
         }
-        c.label(receiving ? L"停止采集" : L"网口采集", {capture.x + 37, capture.y, 74, capture.h}, 14, ink);
+        c.label(replaying() ? L"退出回放" : receiving ? L"停止采集" : L"网口采集", {capture.x + 37, capture.y, 74, capture.h}, 14, ink);
         int filenameEnd = capture.x - 14;
 #ifdef WITH_FFMPEG
         const auto pick = l.bounds(A::Decoder);
@@ -503,7 +534,7 @@ void Player::paint(HDC output) {
 
         c.box({0, l.h - l.bottom, l.w, l.bottom}, panel);
         const int cy = l.baseline(), cx = l.w / 2;
-        if (network) c.networkBar(l, endpoint, live, state, failure);
+        if (network) c.networkBar(l, endpoint, live, state, failure, saving, pressed != A::None ? pressed : hover);
         else {
             const Box bar = l.bounds(A::Timeline);
             int barY = bar.y + bar.h / 2;

@@ -52,6 +52,7 @@ void Playback::request(const std::filesystem::path &path, size_t target, bool re
     std::lock_guard lock(mutex_);
     path_ = path;
     local_.reset();
+    observer_.reset();
     target_ = target;
     backend_ = backend;
     measure_ = measure;
@@ -59,15 +60,27 @@ void Playback::request(const std::filesystem::path &path, size_t target, bool re
     resetRequest();
 }
 
-void Playback::listen(const net::Endpoint &local, hevc::Backend backend, net::ProtocolFactory protocol) {
+void Playback::listen(const net::Endpoint &local, hevc::Backend backend, net::ProtocolFactory protocol,
+                      std::shared_ptr<net::CaptureObserver> observer) {
+    startInput(local, backend, std::move(protocol), std::move(observer));
+}
+
+void Playback::replay(const std::filesystem::path &path, hevc::Backend backend, net::ProtocolFactory protocol) {
+    startInput(path, backend, std::move(protocol), {});
+}
+
+void Playback::startInput(net::Input input, hevc::Backend backend, net::ProtocolFactory protocol,
+                          std::shared_ptr<net::CaptureObserver> observer) {
     std::lock_guard lock(mutex_);
     path_.clear();
-    local_ = local;
+    local_ = std::move(input);
     protocol_ = std::move(protocol);
+    observer_ = std::move(observer);
     backend_ = backend;
     target_ = 0;
     measure_ = false;
     resetRequest();
+    live_.replay = std::holds_alternative<std::filesystem::path>(*local_);
 }
 
 void Playback::stop() { request({}, 0); }
@@ -130,6 +143,7 @@ void Playback::run() {
         active = generation_;
         const auto path = path_;
         const auto local = local_;
+        const auto observer = observer_;
         const auto protocol = protocol_;
         const auto target = target_;
         auto backend = backend_;
@@ -254,7 +268,7 @@ void Playback::run() {
                         }
                     }
                     live_.input = status;
-                }, protocol);
+                }, protocol, observer.get());
                 using video::LiveEvent;
                 video::LiveDecoder decoder(backend, consume, [&](LiveEvent event, const char *error) {
                     if (event == LiveEvent::Started) {
@@ -285,6 +299,13 @@ void Playback::run() {
                         lastPreview = {};
                     }
                     if (cancelled() || !decoder.submit(unit)) break;
+                }
+                if (!cancelled() && std::holds_alternative<std::filesystem::path>(*local)) {
+                    std::lock_guard guard(mutex_);
+                    if (!cancelled()) {
+                        live_.finished = true;
+                        PostMessageW(window_, ready, 0, 0);
+                    }
                 }
                 continue;
             }

@@ -23,6 +23,14 @@ bool sameFormat(const hevc::Sequence &a, const hevc::Sequence &b) {
 }
 } // namespace
 
+std::optional<hevc::Sequence> independentSequence(const EncodedFrame &unit, bool searching) {
+    if (!unit.independent && !(searching && parameterSets(unit.data))) return {};
+    hevc::Stream first(unit.data.data(), unit.data.size());
+    if (first.size() != 1 || !first.repeatable())
+        throw std::runtime_error("Expected one independent picture with sequence headers");
+    return first.sequence();
+}
+
 LiveDecoder::LiveDecoder(hevc::Backend preferred, hevc::Sink sink,
                          std::function<void(LiveEvent, const char *)> notify,
                          std::function<void()> beforeDecode)
@@ -54,13 +62,10 @@ bool LiveDecoder::submit(const EncodedFrame &unit) {
     }
     if (channel_ && unit.number != expected_) drain();
     try {
-        if (unit.independent || (!channel_ && parameterSets(unit.data))) {
-            hevc::Stream first(unit.data.data(), unit.data.size());
-            if (first.size() != 1 || !first.repeatable())
-                throw std::runtime_error("Expected one independent picture with sequence headers");
-            if (channel_ && !sameFormat(sequence_, first.sequence())) drain();
+        if (auto first = independentSequence(unit, !channel_)) {
+            if (channel_ && !sameFormat(sequence_, *first)) drain();
             if (!channel_) {
-                sequence_ = first.sequence();
+                sequence_ = *first;
                 backend_ = preferred_;
                 if (backend_.combined() || !backend_.supports(sequence_.depth, sequence_.codec) ||
                     (backend_.gpu() && sequence_.filmGrain))

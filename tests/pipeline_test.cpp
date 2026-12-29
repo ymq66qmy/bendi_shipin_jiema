@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include "playback.h"
+#include "recording.h"
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -79,6 +80,37 @@ struct Peer {
         require(n == int(record.size()), "send failed");
     }
 };
+
+void replayCustom(const hevc::Stream &input, bool udp) {
+    namespace fs = std::filesystem;
+    const auto folder = fs::temp_directory_path() /
+        (L"protocol-replay-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(udp));
+    require(fs::create_directory(folder), "Temporary recording folder already exists");
+    auto factory = [](net::FrameEvents &events) { return std::make_unique<TestParser>(events); };
+    {
+        auto recorder = std::make_shared<video::Recorder>(folder, udp);
+        recorder->set(true, false);
+        Playback player(HWND_MESSAGE);
+        player.listen({udp, L"127.0.0.1", 0}, hevc::Backend::FFmpeg, factory, recorder);
+        wait(player, [&] { return player.liveStatus().input.port; });
+        Peer peer(udp, player.liveStatus().input.port);
+        for (size_t i = 0; i <= input.size(); ++i) peer.sendUnit(input, i);
+        wait(player, [&] { return player.liveStatus().ended; });
+    }
+    fs::path raw;
+    for (const auto &entry : fs::directory_iterator(folder)) raw = entry.path();
+    require(raw.extension() == L".vraw", "Missing custom protocol capture");
+    {
+        Playback player(HWND_MESSAGE);
+        player.replay(raw, hevc::Backend::FFmpeg, factory);
+        wait(player, [&] { return player.liveStatus().finished; });
+        const auto stats = player.liveStatus();
+        require(stats.decoded == input.size() && !stats.decodeErrors && stats.input.connections == 1,
+                "Replay bypassed the selected protocol parser");
+    }
+    fs::remove(raw);
+    fs::remove(folder);
+}
 
 void run(const hevc::Stream &input, bool udp, hevc::Backend backend) {
     TestOutput output;
@@ -182,6 +214,7 @@ int wmain(int argc, wchar_t **argv) try {
     indexTests(input);
     seekAndPresent(argv[1]);
     for (bool udp : {false, true}) {
+        replayCustom(input, udp);
         run(input, udp, hevc::Backend::FFmpeg);
         for (const auto &gpu : hevc::gpuAdapters()) {
             if (gpu.supports(8, hevc::Codec::AV1)) {

@@ -20,7 +20,7 @@ bool readable(SOCKET s) {
 // A newly connected sender can replace a half-open connection even while
 // the previous sender has only delivered part of a header/payload.
 Read readExact(SOCKET s, SOCKET listener, uint8_t *dst, size_t bytes, const std::atomic_bool &stop,
-               Clock::time_point &last, bool allowIdle = false) {
+               Clock::time_point &last, bool allowIdle, CaptureObserver *observer, Peer peer, bool &first) {
     size_t pos = 0;
     while (pos < bytes && !stop) {
         fd_set set;
@@ -38,6 +38,12 @@ Read readExact(SOCKET s, SOCKET listener, uint8_t *dst, size_t bytes, const std:
         const int n = recv(s, reinterpret_cast<char *>(dst + pos), int(bytes - pos), 0);
         if (n <= 0) return Read::Closed;
         last = Clock::now();
+        // Mark a safe entry point for recordings started in the middle of a read.
+        if (observer) {
+            const auto part = first || (allowIdle && !pos) ? Part::TcpStart : Part::TcpData;
+            observer->received({part, peer, last}, dst + pos, size_t(n));
+            first = false;
+        }
         pos += n;
     }
     return stop ? Read::Closed : Read::Data;
@@ -50,25 +56,30 @@ bool validAddress(const std::wstring &ip) {
 }
 
 static void receiveTcp(SOCKET listener, const std::atomic_bool &stop, ProtocolParser &parser,
-                       FrameEvents &output) {
+                       FrameEvents &output, CaptureObserver *observer) {
     while (!stop) {
         if (!readable(listener)) continue;
-        const auto handle = accept(listener, nullptr, nullptr);
+        sockaddr_in from{};
+        int len = sizeof from;
+        const auto handle = accept(listener, reinterpret_cast<sockaddr *>(&from), &len);
         if (handle == INVALID_SOCKET) {
             if (WSAGetLastError() == WSAECONNRESET) continue;
             fail("accept failed");
         }
         Socket peer(handle);
+        const Peer source{from.sin_addr.s_addr, from.sin_port};
+        bool first = true;
         output.begin();
         auto last = Clock::now();
         const bool clean = parser.stream([&](uint8_t *dst, size_t bytes, bool idle) {
-            return readExact(handle, listener, dst, bytes, stop, last, idle);
+            return readExact(handle, listener, dst, bytes, stop, last, idle, observer, source, first);
         });
+        if (observer) observer->received({Part::TcpEnd, source, Clock::now()}, nullptr, 0);
         if (!stop) output.finish(!clean);
     }
 }
 
-static void receiveUdp(SOCKET s, const std::atomic_bool &stop, ProtocolParser &parser) {
+static void receiveUdp(SOCKET s, const std::atomic_bool &stop, ProtocolParser &parser, CaptureObserver *observer) {
     // Allow other wire formats to use the full UDP datagram size.
     uint8_t packet[65536];
     while (!stop) {
@@ -82,12 +93,15 @@ static void receiveUdp(SOCKET s, const std::atomic_bool &stop, ProtocolParser &p
             if (WSAGetLastError() == WSAECONNRESET) continue;
             fail("recvfrom failed");
         }
-        parser.datagram({from.sin_addr.s_addr, from.sin_port}, packet, size_t(n), Clock::now());
+        const Peer source{from.sin_addr.s_addr, from.sin_port};
+        const auto now = Clock::now();
+        if (observer) observer->received({Part::Datagram, source, now}, packet, size_t(n));
+        parser.datagram(source, packet, size_t(n), now);
     }
 }
 
 static void listenOnce(Endpoint &local, const std::atomic_bool &stop, ProtocolParser &parser,
-                       FrameEvents &output, bool &bound) {
+                       FrameEvents &output, bool &bound, CaptureObserver *observer) {
     Socket server(socket(AF_INET, local.udp ? SOCK_DGRAM : SOCK_STREAM, 0));
     const SOCKET s = server.handle;
     auto addr = address(local);
@@ -106,12 +120,12 @@ static void listenOnce(Endpoint &local, const std::atomic_bool &stop, ProtocolPa
     local.port = ntohs(addr.sin_port);
     bound = true;
     output.listening(local.port);
-    if (local.udp) receiveUdp(s, stop, parser);
-    else receiveTcp(s, stop, parser, output);
+    if (local.udp) receiveUdp(s, stop, parser, observer);
+    else receiveTcp(s, stop, parser, output, observer);
 }
 
 void capture(const Endpoint &local, const std::atomic_bool &stop, const ProtocolFactory &factory,
-             FrameEvents &output) {
+             FrameEvents &output, CaptureObserver *observer) {
     if (!factory) throw std::invalid_argument("Missing protocol factory");
     Winsock winsock;
     Endpoint bindTo = local;
@@ -120,10 +134,11 @@ void capture(const Endpoint &local, const std::atomic_bool &stop, const Protocol
         auto parser = factory(output);
         if (!parser) throw std::runtime_error("Missing protocol parser");
         try {
-            listenOnce(bindTo, stop, *parser, output, bound);
+            listenOnce(bindTo, stop, *parser, output, bound, observer);
             return;
         } catch (const SocketError &error) {
             if (!bound || (!error.transient() && error.code != WSAEADDRINUSE)) throw;
+            if (observer) observer->received({Part::Reset, {}, Clock::now()}, nullptr, 0);
             output.rebinding();
             for (int i = 0; i < 20 && !stop; ++i) std::this_thread::sleep_for(50ms);
         }

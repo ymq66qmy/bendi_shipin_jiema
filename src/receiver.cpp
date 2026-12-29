@@ -1,14 +1,23 @@
 #include "network.h"
+#include "raw_file.h"
 #include <algorithm>
 
 namespace net {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
-Receiver::Receiver(Endpoint local, Progress progress, ProtocolFactory factory)
-    : progress_(std::move(progress)), worker_([this, local = std::move(local), factory = std::move(factory)] {
+Receiver::Receiver(Input input, Progress progress, ProtocolFactory factory, CaptureObserver *observer)
+    : progress_(std::move(progress)), observer_(observer),
+      worker_([this, input = std::move(input), factory = std::move(factory)] {
         std::exception_ptr error;
-        try { capture(local, stop_, factory, *this); }
+        try {
+            if (const auto *local = std::get_if<Endpoint>(&input))
+                capture(*local, stop_, factory, *this, observer_);
+            else {
+                raw::replay(std::get<std::filesystem::path>(input), stop_, factory, *this);
+                if (!stop_ && status_.connected) finish(true);
+            }
+        }
         catch (...) { error = std::current_exception(); }
         std::lock_guard lock(mutex_);
         error_ = error;
@@ -35,6 +44,7 @@ void Receiver::begin() {
     status_.dropped += queue_.clear();
     ++status_.connections;
     status_.connected = true;
+    status_.rebinding = false;
     status_.interrupted = status_.stalled = boundary_ = false;
     publish();
     changed_.notify_one();
@@ -51,9 +61,12 @@ void Receiver::finish(bool interrupted) {
 }
 
 void Receiver::enqueue(Unit unit) {
-    std::lock_guard lock(mutex_);
     if (stop_) return;
     unit.connection = status_.connections;
+    // Only the capture worker modifies the connection number. The recording
+    // sees every parsed frame, even if playback later sheds a backlog.
+    if (observer_) observer_->parsed(unit);
+    std::lock_guard lock(mutex_);
     status_.bytes += unit.data.size();
     ++status_.frames;
     status_.stalled = false;
@@ -64,7 +77,7 @@ void Receiver::enqueue(Unit unit) {
 
 bool Receiver::read(Unit &unit, const std::function<bool()> &cancelled) {
     std::unique_lock lock(mutex_);
-    while (!cancelled() && !done_) {
+    while (!cancelled()) {
         const auto now = Clock::now();
         if (queue_.size() && queue_.readyAt(now) <= now) {
             unit = queue_.pop(now);
@@ -77,6 +90,7 @@ bool Receiver::read(Unit &unit, const std::function<bool()> &cancelled) {
             unit.connection = status_.connections;
             return true;
         }
+        if (done_ && !queue_.size()) break;
         changed_.wait_until(lock, std::min(now + 50ms, queue_.readyAt(now)));
     }
     if (!cancelled() && error_) std::rethrow_exception(error_);
