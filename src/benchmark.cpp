@@ -124,11 +124,13 @@ int wmain(int argc, wchar_t **argv) try {
         }
         else if (arg == L"--version") versionOnly = true;
         else if (arg == L"--repeat" && i + 1 < argc) repeat = number(argv[++i], 1000);
+        else if (arg == L"--gpu-sessions" && i + 1 < argc) opt.gpuSessions = number(argv[++i], 4);
+        else if (arg == L"--gpu-resident") opt.gpuResident = true;
         else if (arg == L"--verify") check = true;
         else throw std::runtime_error("Invalid arguments. Run decoder.exe for usage.");
     }
     if (path.empty() && !versionOnly) {
-        std::puts("decoder.exe -i input.h265 [--decoder hisi|ffmpeg|ffmpeg-plain|gpu|hybrid] [--adapter INDEX]... [--jobs N] [--threads N] [--repeat N] [--verify] [--version] [--list-gpus]");
+        std::puts("decoder.exe -i input.h265 [--decoder hisi|ffmpeg|ffmpeg-plain|gpu|hybrid] [--adapter INDEX]... [--jobs N] [--threads N] [--gpu-sessions N] [--gpu-resident] [--repeat N] [--verify] [--version] [--list-gpus]");
         return 2;
     }
     if (opt.jobs * opt.threads > 64) throw std::runtime_error("Too many threads");
@@ -139,6 +141,8 @@ int wmain(int argc, wchar_t **argv) try {
     const double read = elapsed(start);
     if (input && input->sequence().codec == hevc::Codec::AVC && !explicitDecoder)
         opt.backend = hevc::Backend::FFmpeg;
+    if ((opt.gpuResident || opt.gpuSessions > 1) && opt.backend.mode != hevc::Backend::D3D11)
+        throw std::runtime_error("--gpu-resident and --gpu-sessions require --decoder gpu");
     if (opt.backend == hevc::Backend::HiSi && opt.threads > 2)
         throw std::runtime_error("HiSi supports --threads 1 or 2");
     if (opt.backend.gpu()) {
@@ -173,7 +177,11 @@ int wmain(int argc, wchar_t **argv) try {
     }
     std::sort(times.begin(), times.end());
     const double ms = (times[repeat / 2] + times[(repeat - 1) / 2]) * 0.5;
-    if (check) verify(stream, opt);
+    if (check) {
+        auto verifyOptions = opt;
+        verifyOptions.gpuResident = false;
+        verify(stream, verifyOptions);
+    }
     std::printf("%s %s jobs=%u threads=%u groups=%zu runs=%u\n",
                 path.filename().u8string().c_str(), hevc::backendName(opt.backend),
                 result.jobs, result.threads, stream.groups(opt.backend).size(), repeat);
@@ -182,6 +190,7 @@ int wmain(int argc, wchar_t **argv) try {
                 read, read + ms);
     if (result.fps > 0) std::printf(" source_fps=%.3f", result.fps);
     else std::printf(" source_fps=unknown");
+    if (opt.gpuResident) std::printf(" output=gpu-resident");
     if (check) std::printf(" verified=%zu", result.frames);
     std::puts("");
     return 0;

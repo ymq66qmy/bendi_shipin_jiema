@@ -79,6 +79,8 @@ struct Options {
     Backend backend = Backend::HiSi;
     bool ordered = false; // serialize combined playback in display order
     std::chrono::steady_clock::time_point until{}; // continuous throughput test only
+    unsigned gpuSessions = 1; // independent D3D11VA sessions per adapter
+    bool gpuResident = false; // whole-stream benchmark with output kept on the GPU
 };
 
 struct Frame {

@@ -293,6 +293,12 @@ Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start)
     const size_t firstGroup = size_t(first - groups.begin());
     const size_t remaining = groups.size() - firstGroup;
     const bool hybrid = opt.backend.mode == Backend::Hybrid;
+    if (!opt.gpuSessions || opt.gpuSessions > 4 ||
+        (opt.gpuSessions > 1 && (opt.backend.mode != Backend::D3D11 || opt.ordered)))
+        throw runtime_error("Multiple GPU sessions require unordered D3D11VA decoding");
+    if (opt.gpuResident && (opt.backend.mode != Backend::D3D11 || sink ||
+                            opt.until != std::chrono::steady_clock::time_point{}))
+        throw runtime_error("GPU-resident output requires a whole-stream benchmark without a pixel sink");
     if (opt.backend == Backend::HiSi && s.codec == Codec::AVC)
         throw runtime_error("HiSi SDK only supports H.265. Select FFmpeg for H.264.");
     if (opt.backend == Backend::FFmpegPlain) {
@@ -303,7 +309,7 @@ Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start)
         if (!opt.backend.supports(s.depth, s.codec)) throw runtime_error("Unsupported GPU selection or video profile");
         if (groups.size() < opt.backend.lanes()) throw runtime_error("Not enough independent IDR groups");
         if (opt.jobs > 1 || opt.threads > 1) throw runtime_error("GPU and hybrid parallelism is automatic");
-        opt.jobs = opt.ordered || !hybrid ? unsigned(opt.backend.lanes()) : 0;
+        opt.jobs = opt.ordered || !hybrid ? unsigned(opt.backend.lanes()) * opt.gpuSessions : 0;
         opt.threads = 1;
     } else if (start || (opt.threads && !opt.jobs)) opt.jobs = 1;
 
@@ -364,7 +370,8 @@ Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start)
                 if (hybrid && (!channel || channel > opt.backend.adapters.size()))
                     local.backend = Backend::FFmpeg;
                 else
-                    local.backend = Backend(Backend::D3D11, opt.backend.adapters[channel - unsigned(hybrid)]);
+                    local.backend = Backend(Backend::D3D11,
+                        opt.backend.adapters[(channel - unsigned(hybrid)) % opt.backend.adapters.size()]);
             }
             decoder = makeFFmpeg(s, local, output);
 #else

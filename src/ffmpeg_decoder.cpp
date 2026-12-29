@@ -4,7 +4,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <windows.h>
-#include <d3d11.h>
+#include <d3d11_3.h>
 #include <wrl/client.h>
 
 extern "C" {
@@ -117,7 +117,7 @@ AVPixelFormat hardwareFormat(AVCodecContext *, const AVPixelFormat *formats) {
     return AV_PIX_FMT_NONE; // Never label a silent software fallback as GPU.
 }
 
-void attachGpu(AVCodecContext *context, const AVCodec *codec, const GpuAdapter &gpu) {
+AVD3D11VADeviceContext *attachGpu(AVCodecContext *context, const AVCodec *codec, const GpuAdapter &gpu) {
     const auto &av = api();
     for (int i = 0; ; ++i) {
         const auto *cfg = av.avcodec_get_hw_config(codec, i);
@@ -129,7 +129,8 @@ void attachGpu(AVCodecContext *context, const AVCodec *codec, const GpuAdapter &
                                    std::to_string(gpu.index).c_str(), nullptr, 0));
     // Verify identity in case the DXGI order changed since the menu was built.
     auto *hw = reinterpret_cast<AVHWDeviceContext *>(context->hw_device_ctx->data);
-    auto *device = static_cast<AVD3D11VADeviceContext *>(hw->hwctx)->device;
+    auto *hardware = static_cast<AVD3D11VADeviceContext *>(hw->hwctx);
+    auto *device = hardware->device;
     Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
     Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
     DXGI_ADAPTER_DESC desc{};
@@ -138,6 +139,7 @@ void attachGpu(AVCodecContext *context, const AVCodec *codec, const GpuAdapter &
         (uint64_t(uint32_t(desc.AdapterLuid.HighPart)) << 32 | desc.AdapterLuid.LowPart) != gpu.luid)
         throw std::runtime_error("Selected GPU changed or was removed");
     context->get_format = hardwareFormat;
+    return hardware;
 }
 
 class FFmpeg final : public Channel {
@@ -147,6 +149,8 @@ class FFmpeg final : public Channel {
     std::unique_ptr<AVPacket, Free<AVPacket>> packet{av.av_packet_alloc(), {av.av_packet_free}};
     std::unique_ptr<AVFrame, Free<AVFrame>> frame{av.av_frame_alloc(), {av.av_frame_free}};
     std::unique_ptr<AVFrame, Free<AVFrame>> download{nullptr, {av.av_frame_free}};
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext3> videoQueue;
+    std::unique_ptr<void, decltype(&CloseHandle)> videoDone{nullptr, CloseHandle};
     // Keep subsequent pictures in flight before blocking on a GPU readback.
     std::vector<std::unique_ptr<AVFrame, Free<AVFrame>>> surfaces;
     size_t head = 0, queued = 0;
@@ -231,14 +235,23 @@ public:
         context.reset(av.avcodec_alloc_context3(codec));
         if (!context || !packet || !frame) throw std::bad_alloc();
         if (options.backend.gpu()) {
-            context->extra_hw_frames = 3;
-            for (int i = 0; i <= context->extra_hw_frames; ++i) {
-                surfaces.emplace_back(av.av_frame_alloc(), Free<AVFrame>{av.av_frame_free});
-                if (!surfaces.back()) throw std::bad_alloc();
+            auto *hardware = attachGpu(context.get(), codec, *gpuAdapter(options.backend.adapters.front()));
+            if (options.gpuResident) {
+                // Let the driver queue work ahead without waiting for a decoder surface.
+                context->extra_hw_frames = 8;
+                if (FAILED(hardware->device_context->QueryInterface(IID_PPV_ARGS(videoQueue.GetAddressOf()))))
+                    throw std::runtime_error("GPU-resident benchmark requires D3D11 video queue synchronization");
+                videoDone.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+                if (!videoDone) throw std::runtime_error("Cannot create D3D11 video completion event");
+            } else {
+                context->extra_hw_frames = 3;
+                for (int i = 0; i <= context->extra_hw_frames; ++i) {
+                    surfaces.emplace_back(av.av_frame_alloc(), Free<AVFrame>{av.av_frame_free});
+                    if (!surfaces.back()) throw std::bad_alloc();
+                }
+                download.reset(av.av_frame_alloc());
+                if (!download) throw std::bad_alloc();
             }
-            download.reset(av.av_frame_alloc());
-            if (!download) throw std::bad_alloc();
-            attachGpu(context.get(), codec, *gpuAdapter(options.backend.adapters.front()));
         }
         context->thread_count = int(options.threads);
         context->thread_type = options.backend == Backend::FFmpegPlain ? 0 : FF_THREAD_FRAME;
@@ -265,12 +278,26 @@ public:
                 while (drain && queued) {
                     if (!readOldest()) return false;
                 }
+                if (drain && videoQueue) {
+                    // Include completion on the video engine in the timed run.
+                    videoQueue->Flush1(D3D11_CONTEXT_TYPE_VIDEO, videoDone.get());
+                    if (WaitForSingleObject(videoDone.get(), 10000) != WAIT_OBJECT_0)
+                        throw std::runtime_error("D3D11 video completion wait failed");
+                }
                 return true;
             }
             check(rc);
             const auto &f = *frame;
             if (f.decode_error_flags || (f.flags & AV_FRAME_FLAG_CORRUPT))
                 throw std::runtime_error("Corrupt FFmpeg picture");
+            if (videoQueue) {
+                if (f.format != AV_PIX_FMT_D3D11 || !f.hw_frames_ctx || !f.data[0] ||
+                    f.width <= 0 || f.height <= 0)
+                    throw std::runtime_error("Expected D3D11 hardware frame");
+                if (!display({{}, {}, unsigned(f.width), unsigned(f.height), sequence.depth,
+                              unsigned(f.colorspace), f.color_range == AVCOL_RANGE_JPEG})) return false;
+                continue;
+            }
             if (download) {
                 frame.swap(surfaces[(head + queued) % surfaces.size()]);
                 if (++queued == surfaces.size() && !readOldest()) return false;
