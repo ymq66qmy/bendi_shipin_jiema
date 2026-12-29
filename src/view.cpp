@@ -169,7 +169,7 @@ struct Canvas {
     }
 
     void details(const Layout &l, const Surface &f, double rate, State state,
-                 const DecodeSample &lastSecond, const Text &measurement) {
+                 const DecodeSample &lastSecond, const Text &measurement, const LiveStatus *live) {
         const int x = l.w - l.side;
         const int h = l.h - l.bottom - l.top;
         box({x, l.top, l.side, h}, side);
@@ -183,17 +183,24 @@ struct Canvas {
         };
         label(L"视频参数", {x + 18, y, 100, 28}, 15, paper, StringAlignmentNear, true);
         Text status = state == S::Ended ? L"已结束" : state == S::Paused ? L"已暂停" :
-                      state == S::Stopped ? L"已停止" : L"播放中";
+                      state == S::Stopped ? L"已停止" : state == S::Failed ? L"已中断" :
+                      live ? L"采集中" : L"播放中";
         dot(l.w - 77, y + 14, 3, accent);
         label(status, {l.w - 70, y, 50, 28}, 13, accent, StringAlignmentFar);
         y += 35;
         row(L"编码", f.codec == hevc::Codec::AVC ? L"H.264 / AVC" : L"H.265 / HEVC");
         row(L"分辨率", std::to_wstring(f.width) + L" × " + std::to_wstring(f.height));
         row(L"码流帧率", f.fps > 0 ? fpsText(f.fps) + L" 帧/s" : L"未知");
-        row(L"播放帧率", fpsText(rate) + L" 帧/s");
+        if (live) row(L"上秒解码", std::to_wstring(lastSecond.frames) + L" 帧");
+        else row(L"播放帧率", fpsText(rate) + L" 帧/s");
         row(L"像素格式", f.format + L"  ·  " + std::to_wstring(f.depth) + L" bit");
-        row(L"文件大小", decimal(f.bytes / 1048576.0) + L" MiB");
-        row(L"当前帧", std::to_wstring(f.index + 1) + L" / " + std::to_wstring(f.total));
+        if (live) {
+            row(L"接收码流", decimal(live->input.bytes / 1048576.0) + L" MiB");
+            row(L"当前帧号", std::to_wstring(f.index));
+        } else {
+            row(L"文件大小", decimal(f.bytes / 1048576.0) + L" MiB");
+            row(L"当前帧", std::to_wstring(f.index + 1) + L" / " + std::to_wstring(f.total));
+        }
         y += 12;
         box({x + 21, y, l.side - 42, 1}, border);
         y += 12;
@@ -203,6 +210,14 @@ struct Canvas {
             f.backend.combined() ? L"多 GPU 解码" : f.backend.gpu() ? L"GPU 硬件解码" :
             f.backend == hevc::Backend::FFmpegPlain ? L"CPU 无加速" : L"CPU 软件解码",
             (f.backend == hevc::Backend::HiSi ? L"HiSi  " : L"FFmpeg  ") + f.version);
+        if (live) {
+            row(L"完整接收", std::to_wstring(live->input.frames) + L" 帧");
+            row(L"解码输出", std::to_wstring(live->decoded) + L" 帧", accent);
+            row(L"丢失或溢出", std::to_wstring(live->input.lost) + L" 帧");
+            row(L"等待关键帧", L"跳过 " + std::to_wstring(live->skipped) + L" 帧");
+            row(L"无效数据报", std::to_wstring(live->input.invalid) + L" 个");
+            return;
+        }
         row(L"满速实测", measurement, accent);
         if (l.hybrid) {
             row(L"CPU / GPU", f.measuredFps ?
@@ -229,6 +244,32 @@ struct Canvas {
         };
         column(x + 77, L"本次累计", f.cumulative);
         column(x + 162, L"上一秒", lastSecond);
+    }
+
+    void networkBar(const Layout &l, const net::Endpoint &ep, const LiveStatus &live, State state,
+                    const Text &error) {
+        const auto &input = live.input;
+        const int y = l.h - l.bottom;
+        const Color ink = state == S::Failed ? Color(255, 161, 126) : accent;
+        const Text status = !error.empty() ? error : live.ended ? L"采集结束  ·  按 S 返回" :
+            !input.port ? L"正在启动…" : !input.connected ? L"正在监听" :
+            live.waitingForKey ? L"等待独立关键帧" : L"正在接收";
+        dot(32, y + 28, 4, ink);
+        label(status, {44, y + 11, l.w - 340, 34}, 15, ink, StringAlignmentNear, true);
+        label(ep.label(), {l.w - 304, y + 11, 274, 34}, 15, paper, StringAlignmentFar, true, true);
+        box({26, y + 53, l.w - 52, 1}, border);
+        const int step = (l.w - 100) / 5;
+        auto metric = [&](int i, const Text &name, size_t value) {
+            const int x = 26 + i * step;
+            label(name, {x, y + 62, 55, 36}, 14, secondary);
+            label(std::to_wstring(value), {x + 52, y + 62, step - 54, 36}, 16,
+                  i > 1 && value ? Color(255, 180, 120) : paper, StringAlignmentNear, true, true);
+        };
+        metric(0, L"收帧", input.frames);
+        metric(1, L"解码", live.decoded);
+        metric(2, L"丢帧", input.lost);
+        metric(3, L"跳过", live.skipped);
+        metric(4, L"坏包", input.invalid);
     }
 
     void decoderPicker(const Layout &l, const hevc::Backend &selected, const Surface *frame, size_t offset, A hot) {
@@ -365,11 +406,22 @@ void Player::paint(HDC output) {
         Canvas c(dc, dpi);
         c.g.Clear(Color(5, 7, 11));
         auto hot = [&](A a) { return hover == a || pressed == a; };
-        if (!frame) c.splash(l, waiting, failure, hot(A::Select));
+        if (!frame && network) {
+            const int y = l.middle();
+            c.label(endpoint.label(), {0, y - 54, l.w, 40}, 24, accent, StringAlignmentCenter, true);
+            const Text hint = !failure.empty() ? failure : !live.input.port ? L"正在打开网口…" :
+                live.input.connected ? L"等待带参数集的独立关键帧…" :
+                endpoint.udp ? L"等待 UDP 视频数据…" : L"等待 TCP 推流端连接…";
+            c.label(hint, {20, y, l.w - 40, 32}, 17, paper, StringAlignmentCenter);
+            c.label(failure.empty() ? L"使用 stream_send 发送 HVS1 格式的码流" : L"点击“网口采集”重新设置",
+                    {0, y + 40, l.w, 24}, 14, secondary, StringAlignmentCenter);
+        } else if (!frame) c.splash(l, waiting, failure, hot(A::Select));
         if (showInfo) {
             const Text measurement = measuring ? L"测速中…" : measureFailed ? L"测速失败" :
                 frame->measuredFps ? std::to_wstring(*frame->measuredFps) + L" 帧/s" : L"—";
-            c.details(l, *frame, fps(), state, lastSecond, measurement);
+            c.details(l, *frame, fps(), state, lastSecond, measurement, network ? &live : nullptr);
+        }
+        if (showInfo && !network) {
             const auto button = l.bounds(A::Measure);
             c.box(button, hot(A::Measure) && !waiting ? Color(39, 83, 82) : active, 7);
             c.label(measuring ? L"测速中…" : L"满速测 1 秒", button, 13, waiting ? secondary : accent,
@@ -380,22 +432,39 @@ void Player::paint(HDC output) {
         c.box({25, 16, 32, 32}, accent, 9);
         c.play(41, 32, 10, dark);
         c.label(L"视频播放器", {66, 0, 124, l.top}, 17, paper, StringAlignmentNear, true);
-        int filenameEnd = l.bounds(A::Open).x - 14;
+        const auto capture = l.bounds(A::Network);
+        const bool receiving = network && state == S::Playing;
+        const auto ink = receiving ? Color(255, 172, 136) : accent;
+        c.box(capture, hot(A::Network) ? border : receiving ? Color(64, 44, 43) : active, 8);
+        const int nx = capture.x + 21;
+        if (receiving) c.box({nx - 6, 26, 12, 12}, ink, 3);
+        else {
+            c.line(nx, 26, nx - 7, 38, ink, 1.5f);
+            c.line(nx, 26, nx + 7, 38, ink, 1.5f);
+            c.dot(nx, 26, 3, ink);
+            c.dot(nx - 7, 38, 3, ink);
+            c.dot(nx + 7, 38, 3, ink);
+        }
+        c.label(receiving ? L"停止采集" : L"网口采集", {capture.x + 37, capture.y, 74, capture.h}, 14, ink);
+        int filenameEnd = capture.x - 14;
 #ifdef WITH_FFMPEG
         const auto pick = l.bounds(A::Decoder);
         filenameEnd = pick.x - 14;
-        if (l.w >= 875) {
+        if (l.w >= 995) {
             c.label(L"解码方式", {pick.x - 82, 0, 70, l.top}, 14, secondary, StringAlignmentFar);
             filenameEnd -= 80;
         }
-        c.box(pick, hot(A::Decoder) || decoderMenu ? Color(39, 83, 82) : active, 8);
-        c.label(decoderLabel(backend), {pick.x + 4, pick.y, pick.w - 30, pick.h}, 14,
-                accent, StringAlignmentCenter, true);
-        const int ax = pick.x + pick.w - 19, ay = decoderMenu ? -2 : 2;
-        c.line(ax - 4, 32 - ay, ax, 32 + ay, accent);
-        c.line(ax, 32 + ay, ax + 4, 32 - ay, accent);
+        if (network) c.label(decoderLabel(backend), pick, 14, secondary, StringAlignmentCenter, true);
+        else {
+            c.box(pick, hot(A::Decoder) || decoderMenu ? Color(39, 83, 82) : active, 8);
+            c.label(decoderLabel(backend), {pick.x + 4, pick.y, pick.w - 30, pick.h}, 14,
+                    accent, StringAlignmentCenter, true);
+            const int ax = pick.x + pick.w - 19, ay = decoderMenu ? -2 : 2;
+            c.line(ax - 4, 32 - ay, ax, 32 + ay, accent);
+            c.line(ax, 32 + ay, ax + 4, 32 - ay, accent);
+        }
 #endif
-        if (!path.empty()) {
+        if (!path.empty() && filenameEnd > 258) {
             c.box({200, 22, 1, 20}, border);
             c.label(path.filename().wstring(), {217, 0, filenameEnd - 217, l.top}, 14, secondary);
         }
@@ -414,68 +483,72 @@ void Player::paint(HDC output) {
 
         c.box({0, l.h - l.bottom, l.w, l.bottom}, panel);
         const int cy = l.baseline(), cx = l.w / 2;
-        const Box bar = l.bounds(A::Timeline);
-        int barY = bar.y + bar.h / 2;
-        const size_t pos = dragging ? position(mouseX) : target;
-        double fraction = frame && frame->total > 1 ? double(pos) / (frame->total - 1) : 0;
-        if (state == S::Ended && !dragging) fraction = 1;
-        int px = bar.x + int(fraction * bar.w);
-        c.box({bar.x, barY - 2, bar.w, 4}, Color(52, 63, 79), 2);
-        if (frame) {
-            if (px > bar.x) c.box({bar.x, barY - 2, px - bar.x, 4}, accent);
-            c.dot(px, barY, dragging || hot(A::Timeline) ? 8 : 6, accent);
-        }
-        const double duration = frame ? frame->total / fps() : 0;
-        const auto current = clockText(state == S::Ended && !dragging ? duration : pos / fps());
-        const auto titleColor = frame ? paper : dim;
-        const auto total = clockText(duration);
-        const Box selector = l.bounds(A::Fps);
-        const bool longTime = total.size() > 5;
-        const bool stacked = selector.x < (longTime ? 206 : 148);
-        c.label(current, {24, cy - (stacked ? 23 : 16), 90, stacked ? 22 : 32}, 16,
-                titleColor, StringAlignmentNear, true, true);
-        const int timeX = stacked ? 24 : current.size() > 5 ? 106 : 82;
-        c.label(stacked ? total : L"/   " + total, {timeX, cy - (stacked ? 1 : 16), 105, stacked ? 22 : 32},
-                15, frame ? secondary : dim, StringAlignmentNear, false, true);
-        if (!longTime && selector.x >= 220)
-            c.label(L"播放帧率", {selector.x - 77, cy - 16, 68, 32}, 13, secondary, StringAlignmentFar);
-        c.box(selector, fpsMenu ? active : hot(A::Fps) ? border : Color(32, 39, 51), 9);
-        const int arrow = selector.x + selector.w - 17;
-        const int dir = fpsMenu ? 1 : -1;
-        c.line(arrow - 4, cy - 2 * dir, arrow, cy + 2 * dir, secondary, 1.6f);
-        c.line(arrow, cy + 2 * dir, arrow + 4, cy - 2 * dir, secondary, 1.6f);
-        c.label(frameRate.followSource ? L"自动" : L"固定", {selector.x + 9, selector.y, 37, selector.h},
-                13, frameRate.followSource ? accent : secondary, StringAlignmentCenter);
-        const auto selectedFps = fpsText(fps());
-        c.label(selectedFps + L" 帧/s", {selector.x + 41, selector.y, 78, selector.h},
-                selectedFps.size() > 5 ? 12 : 14, paper, StringAlignmentCenter, true, true);
-        if (frame && (dragging || hot(A::Timeline))) {
-            const int tip = std::clamp(mouseX - 44, 5, l.w - 93);
-            c.box({tip, barY - 43, 88, 29}, border, 7);
-            c.label(clockText(position(mouseX) / fps()), {tip, barY - 43, 88, 29},
-                    14, paper, StringAlignmentCenter, false, true);
-        }
-        for (A a : {A::Back, A::Forward, A::Stop, A::Full})
-            if (hot(a)) c.box(l.bounds(a), border, 9);
-        c.box({cx - 115, cy - 7, 14, 14}, titleColor, 3);
-        c.skip(cx - 60, cy, -1, titleColor);
-        c.skip(cx + 60, cy, 1, titleColor);
-        c.dot(cx, cy, 25, !frame ? border : hot(A::Play) ? Color(130, 249, 222) : accent);
-        if (state == S::Playing && frame) {
-            c.box({cx - 7, cy - 9, 5, 18}, dark, 2);
-            c.box({cx + 2, cy - 9, 5, 18}, dark, 2);
-        } else c.play(cx, cy, 10, frame ? dark : dim);
+        if (network) c.networkBar(l, endpoint, live, state, failure);
+        else {
+            const Box bar = l.bounds(A::Timeline);
+            int barY = bar.y + bar.h / 2;
+            const size_t pos = dragging ? position(mouseX) : target;
+            double fraction = frame && frame->total > 1 ? double(pos) / (frame->total - 1) : 0;
+            if (state == S::Ended && !dragging) fraction = 1;
+            int px = bar.x + int(fraction * bar.w);
+            c.box({bar.x, barY - 2, bar.w, 4}, Color(52, 63, 79), 2);
+            if (frame) {
+                if (px > bar.x) c.box({bar.x, barY - 2, px - bar.x, 4}, accent);
+                c.dot(px, barY, dragging || hot(A::Timeline) ? 8 : 6, accent);
+            }
+            const double duration = frame ? frame->total / fps() : 0;
+            const auto current = clockText(state == S::Ended && !dragging ? duration : pos / fps());
+            const auto titleColor = frame ? paper : dim;
+            const auto total = clockText(duration);
+            const Box selector = l.bounds(A::Fps);
+            const bool longTime = total.size() > 5;
+            const bool stacked = selector.x < (longTime ? 206 : 148);
+            c.label(current, {24, cy - (stacked ? 23 : 16), 90, stacked ? 22 : 32}, 16,
+                    titleColor, StringAlignmentNear, true, true);
+            const int timeX = stacked ? 24 : current.size() > 5 ? 106 : 82;
+            c.label(stacked ? total : L"/   " + total, {timeX, cy - (stacked ? 1 : 16), 105, stacked ? 22 : 32},
+                    15, frame ? secondary : dim, StringAlignmentNear, false, true);
+            if (!longTime && selector.x >= 220)
+                c.label(L"播放帧率", {selector.x - 77, cy - 16, 68, 32}, 13, secondary, StringAlignmentFar);
+            c.box(selector, fpsMenu ? active : hot(A::Fps) ? border : Color(32, 39, 51), 9);
+            const int arrow = selector.x + selector.w - 17;
+            const int dir = fpsMenu ? 1 : -1;
+            c.line(arrow - 4, cy - 2 * dir, arrow, cy + 2 * dir, secondary, 1.6f);
+            c.line(arrow, cy + 2 * dir, arrow + 4, cy - 2 * dir, secondary, 1.6f);
+            c.label(frameRate.followSource ? L"自动" : L"固定", {selector.x + 9, selector.y, 37, selector.h},
+                    13, frameRate.followSource ? accent : secondary, StringAlignmentCenter);
+            const auto selectedFps = fpsText(fps());
+            c.label(selectedFps + L" 帧/s", {selector.x + 41, selector.y, 78, selector.h},
+                    selectedFps.size() > 5 ? 12 : 14, paper, StringAlignmentCenter, true, true);
+            if (frame && (dragging || hot(A::Timeline))) {
+                const int tip = std::clamp(mouseX - 44, 5, l.w - 93);
+                c.box({tip, barY - 43, 88, 29}, border, 7);
+                c.label(clockText(position(mouseX) / fps()), {tip, barY - 43, 88, 29},
+                        14, paper, StringAlignmentCenter, false, true);
+            }
+            for (A a : {A::Back, A::Forward, A::Stop})
+                if (hot(a)) c.box(l.bounds(a), border, 9);
+            c.box({cx - 115, cy - 7, 14, 14}, titleColor, 3);
+            c.skip(cx - 60, cy, -1, titleColor);
+            c.skip(cx + 60, cy, 1, titleColor);
+            c.dot(cx, cy, 25, !frame ? border : hot(A::Play) ? Color(130, 249, 222) : accent);
+            if (state == S::Playing && frame) {
+                c.box({cx - 7, cy - 9, 5, 18}, dark, 2);
+                c.box({cx + 2, cy - 9, 5, 18}, dark, 2);
+            } else c.play(cx, cy, 10, frame ? dark : dim);
 
-        c.box({l.w - 216, cy - 18, 134, 36}, Color(32, 39, 51), 9);
-        for (A a : {A::Slower, A::Rate, A::Faster}) if (hot(a)) c.box(l.bounds(a), border, 8);
-        auto minus = rate == 0 ? dim : titleColor;
-        auto plus = rate == int(rates.size()) - 1 ? dim : titleColor;
-        c.line(l.w - 204, cy, l.w - 192, cy, minus);
-        c.line(l.w - 106, cy, l.w - 94, cy, plus);
-        c.line(l.w - 100, cy - 6, l.w - 100, cy + 6, plus);
-        const wchar_t *rateText[] = {L"0.25×", L"0.5×", L"0.75×", L"1×", L"1.25×", L"1.5×", L"2×", L"3×", L"4×"};
-        c.label(rateText[rate], l.bounds(A::Rate), 15, rate != 3 && frame ? accent : titleColor,
-                StringAlignmentCenter, true, true);
+            c.box({l.w - 216, cy - 18, 134, 36}, Color(32, 39, 51), 9);
+            for (A a : {A::Slower, A::Rate, A::Faster}) if (hot(a)) c.box(l.bounds(a), border, 8);
+            auto minus = rate == 0 ? dim : titleColor;
+            auto plus = rate == int(rates.size()) - 1 ? dim : titleColor;
+            c.line(l.w - 204, cy, l.w - 192, cy, minus);
+            c.line(l.w - 106, cy, l.w - 94, cy, plus);
+            c.line(l.w - 100, cy - 6, l.w - 100, cy + 6, plus);
+            const wchar_t *rateText[] = {L"0.25×", L"0.5×", L"0.75×", L"1×", L"1.25×", L"1.5×", L"2×", L"3×", L"4×"};
+            c.label(rateText[rate], l.bounds(A::Rate), 15, rate != 3 && frame ? accent : titleColor,
+                    StringAlignmentCenter, true, true);
+        }
+        if (hot(A::Full)) c.box(l.bounds(A::Full), border, 9);
         for (int sx : {-1, 1}) for (int sy : {-1, 1}) {
             int k = full ? 4 : 10, step = full ? 6 : -6;
             int x = l.w - 44 + sx * k, y = cy + sy * k;

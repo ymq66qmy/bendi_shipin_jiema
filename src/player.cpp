@@ -1,4 +1,5 @@
 #include "player.h"
+#include "network_dialog.h"
 
 #include <cmath>
 #include <commdlg.h>
@@ -14,7 +15,7 @@ using S = State;
 Box Layout::bounds(A a) const {
     const int c = w / 2, y = baseline();
     const int left = std::min(226, c - 282), topY = y - 284;
-    const int panelX = w - 644;
+    const int panelX = w - 768;
     if (a >= A::FirstGpu) return {panelX + 8, gpuTop + int(gpuRow(a)) * 54, 354, 50};
     for (size_t i = 0; i < std::size(cpuChoices); ++i)
         if (a == cpuChoices[i].action) return {panelX + 8, cpuTop + int(i) * 40, 354, 38};
@@ -29,9 +30,10 @@ Box Layout::bounds(A a) const {
         case A::FpsDown:   return {left + 139, topY + 44, 32, 32};
         case A::FpsUp:     return {left + 248, topY + 44, 32, 32};
         case A::SourceFps: return {left + 8, topY + 206, 276, 40};
-        case A::Decoder:  return {w - 452, 14, 178, 36};
+        case A::Decoder:  return {w - 576, 14, 178, 36};
         case A::DecoderPanel: return {panelX, 56, 370, gpuTop - 48 + int(std::max<size_t>(1, gpuRows())) * 54};
         case A::Open:     return {w - 256, 14, 112, 36};
+        case A::Network:  return {w - 380, 14, 112, 36};
         case A::Info:     return {w - 132, 14, 108, 36};
         case A::Measure:  return {w - 122, top + 73 + 7 * infoGap(), 102, 28};
         case A::Select:   return {c - 78, middle() + 65, 156, 44};
@@ -54,7 +56,7 @@ Player::Player(HWND window) : hwnd(window), playback(window) {
 }
 
 void Player::schedule() const {
-    if (state == S::Playing) SetTimer(hwnd, 1, 10, nullptr);
+    if (state == S::Playing) SetTimer(hwnd, 1, network ? 100 : 10, nullptr);
     else KillTimer(hwnd, 1);
 }
 
@@ -71,6 +73,12 @@ bool Player::available(const hevc::Backend &choice) const {
 
 A Player::hit(int x, int y) const {
     auto l = layout();
+    if (l.bounds(A::Network).contains(x, y)) return A::Network;
+    if (network) {
+        for (A a : {A::Open, A::Full, A::Info})
+            if ((a != A::Info || frame) && l.bounds(a).contains(x, y)) return a;
+        return A::None;
+    }
 #ifdef WITH_FFMPEG
     if (l.bounds(A::Decoder).contains(x, y)) return A::Decoder;
     if (decoderMenu && l.bounds(A::DecoderPanel).contains(x, y)) {
@@ -110,6 +118,7 @@ size_t Player::position(int x) const {
 
 void Player::title() const {
     std::wstring caption = L"视频播放器";
+    if (network) caption = endpoint.label() + L"  —  " + caption;
     if (!path.empty()) caption = path.filename().wstring() + L"  —  " + caption;
     SetWindowTextW(hwnd, caption.c_str());
 }
@@ -124,6 +133,7 @@ void Player::requestFrame(bool reopen, bool measure) {
 
 void Player::open(const std::filesystem::path &file) {
     if (file.empty()) return;
+    network = false;
     path = file;
     backend = preferred;
     gpuOffset = 0;
@@ -205,6 +215,106 @@ void Player::choose() {
     if (GetOpenFileNameW(&ofn)) open(file);
 }
 
+static INT_PTR CALLBACK networkDialog(HWND dialog, UINT msg, WPARAM key, LPARAM data) {
+    if (msg == WM_INITDIALOG) {
+        SetWindowLongPtrW(dialog, DWLP_USER, data);
+        const auto &ep = *reinterpret_cast<const net::Endpoint *>(data);
+        for (const auto *name : {L"TCP  ·  监听连接", L"UDP  ·  接收数据报"})
+            SendDlgItemMessageW(dialog, IDC_PROTOCOL, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+        SendDlgItemMessageW(dialog, IDC_PROTOCOL, CB_SETCURSEL, ep.udp, 0);
+        SetDlgItemTextW(dialog, IDC_ADDRESS, ep.address.c_str());
+        SetDlgItemInt(dialog, IDC_PORT, ep.port, FALSE);
+        return TRUE;
+    }
+    if (msg != WM_COMMAND) return FALSE;
+    if (LOWORD(key) == IDCANCEL) {
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    if (LOWORD(key) != IDOK) return FALSE;
+    wchar_t ip[32]{};
+    GetDlgItemTextW(dialog, IDC_ADDRESS, ip, int(std::size(ip)));
+    const auto port = GetDlgItemInt(dialog, IDC_PORT, nullptr, FALSE);
+    if (!net::validAddress(ip) || !port || port > 65535) {
+        MessageBoxW(dialog, L"请输入有效的本机 IPv4 地址和 1 到 65535 之间的端口。",
+                    L"检查采集设置", MB_OK | MB_ICONWARNING);
+        return TRUE;
+    }
+    auto &ep = *reinterpret_cast<net::Endpoint *>(GetWindowLongPtrW(dialog, DWLP_USER));
+    ep.udp = SendDlgItemMessageW(dialog, IDC_PROTOCOL, CB_GETCURSEL, 0, 0) == 1;
+    ep.address = ip;
+    ep.port = uint16_t(port);
+    EndDialog(dialog, IDOK);
+    return TRUE;
+}
+
+void Player::chooseNetwork() {
+    const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_NETWORK),
+                                        hwnd, networkDialog, reinterpret_cast<LPARAM>(&endpoint));
+    if (result == -1) showNotice(L"无法打开网口采集设置");
+    if (result != IDOK) return;
+    path.clear();
+    frame.reset();
+    network = true;
+    live = {};
+    state = S::Playing;
+    waiting = true;
+    measuring = measureFailed = dragging = decoderMenu = fpsMenu = false;
+    gpuOffset = target = 0;
+    lastSecond = {};
+    failure.clear();
+    notice.clear();
+    backend = preferred;
+    if (backend.combined()) {
+        backend = hevc::Backend::FFmpeg;
+        showNotice(L"网口采集使用单通道，本次使用 FFmpeg CPU");
+    }
+    playback.listen(endpoint, backend);
+    title();
+    schedule();
+    update();
+}
+
+void Player::stopNetwork() {
+    playback.stop();
+    network = waiting = false;
+    state = S::Empty;
+    backend = preferred;
+    notice.clear();
+    failure.clear();
+    frame.reset();
+    lastSecond = {};
+    title();
+    schedule();
+    update();
+}
+
+void Player::tickNetwork() {
+    if (state != S::Playing) return;
+    live = playback.liveStatus();
+    lastSecond = playback.lastSecond();
+    if (playback.take(frame)) {
+        waiting = false;
+        if (backend != frame->backend) {
+            backend = frame->backend;
+            showNotice(L"所选解码器不支持当前码流，本次使用 FFmpeg CPU");
+        }
+    }
+    const auto error = playback.error();
+    if (!error.empty()) {
+        failure = L"采集失败  ·  " + std::wstring(error.begin(), error.end());
+        if (error.find("bind failed") == 0) failure = L"监听失败，请检查本机地址和端口占用";
+        if (error.find("FFmpeg") != std::string::npos && !frame) failure = L"无法解码，请检查 FFmpeg 支持和运行库";
+        state = S::Failed;
+        waiting = false;
+        schedule();
+    } else if (live.ended) {
+        state = S::Ended;
+        schedule();
+    }
+    update();
+}
+
 void Player::seek(size_t index) {
     if (!frame) return;
     target = std::min(index, frame->total - 1);
@@ -240,6 +350,7 @@ void Player::selectFps(A a) {
 }
 
 void Player::tick() {
+    if (network) return tickNetwork();
     if (dragging || (!waiting && state != S::Playing)) return;
     if (state == S::Playing && !measuring) {
         const auto sample = playback.lastSecond();
@@ -321,6 +432,14 @@ void Player::toggleFull() {
 }
 
 void Player::invoke(A a) {
+    if (a == A::Network) {
+        if (network && state == S::Playing) return stopNetwork();
+        return chooseNetwork();
+    }
+    if (network) {
+        if (a == A::Stop) return stopNetwork();
+        if (a != A::Open && a != A::Info && a != A::Full) return;
+    }
     if (a == A::Decoder) {
         fpsMenu = false;
         decoderMenu = !decoderMenu;
@@ -444,12 +563,15 @@ LRESULT Player::handle(UINT message, WPARAM key, LPARAM data) {
             }
             switch (key) {
                 case 'O': if (GetKeyState(VK_CONTROL) < 0) choose(); break;
+                case 'N':
+                    if (GetKeyState(VK_CONTROL) < 0 && !(data & (1L << 30))) invoke(A::Network);
+                    break;
                 case VK_SPACE: if (!(data & (1L << 30))) invoke(A::Play); break;
                 case 'S': invoke(A::Stop); break;
                 case 'I': invoke(A::Info); break;
 #ifdef WITH_FFMPEG
                 case 'D':
-                    if (!(data & (1L << 30))) cycleDecoder();
+                    if (!network && !(data & (1L << 30))) cycleDecoder();
                     break;
 #endif
                 case VK_LEFT: invoke(A::Back); break;

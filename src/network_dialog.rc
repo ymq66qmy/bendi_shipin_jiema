@@ -1,0 +1,19 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "network_dialog.h"
+
+IDD_NETWORK DIALOGEX 0, 0, 242, 148
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "网口采集"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "传输协议(&T)", -1, 12, 15, 65, 12
+    COMBOBOX IDC_PROTOCOL, 83, 12, 147, 48, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT "本机 IPv4(&I)", -1, 12, 40, 65, 12
+    EDITTEXT IDC_ADDRESS, 83, 37, 147, 16, ES_AUTOHSCROLL
+    LTEXT "监听端口(&P)", -1, 12, 65, 65, 12
+    EDITTEXT IDC_PORT, 83, 62, 147, 16, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT "本机测试用 127.0.0.1，所有网卡用 0.0.0.0。\n先开始采集，再用 stream_send 发送 HVS1 视频流。", -1, 12, 87, 218, 28
+    DEFPUSHBUTTON "开始采集", IDOK, 100, 119, 66, 18
+    PUSHBUTTON "取消", IDCANCEL, 172, 119, 58, 18
+END

@@ -5,7 +5,7 @@
 #include <array>
 #include <chrono>
 
-enum class Action { None, Open, Select, Decoder, DecoderPanel, HiSi, FFmpeg, FFmpegPlain, Info, Measure, Timeline, Stop, Back, Play, Forward,
+enum class Action { None, Open, Network, Select, Decoder, DecoderPanel, HiSi, FFmpeg, FFmpegPlain, Info, Measure, Timeline, Stop, Back, Play, Forward,
                     Slower, Rate, Faster, Full, Fps, FpsPanel, FixedFps, SourceFps, FpsDown, FpsUp,
                     FirstPreset, LastPreset = FirstPreset + PlaybackFps::presets.size() - 1, FirstGpu };
 constexpr Action presetAction(size_t i) { return Action(int(Action::FirstPreset) + i); }
@@ -71,6 +71,9 @@ private:
     BackBuffer buffer;
     Playback playback;
     std::filesystem::path path;
+    net::Endpoint endpoint;
+    LiveStatus live;
+    bool network = false;
     std::unique_ptr<Surface> frame;
     DecodeSample lastSecond;
     bool measuring = false, measureFailed = false;
@@ -105,6 +108,9 @@ private:
     void schedule() const;
     void update() const { InvalidateRect(hwnd, nullptr, FALSE); }
     void choose();
+    void chooseNetwork();
+    void stopNetwork();
+    void tickNetwork();
     void requestFrame(bool reopen = false, bool measure = false);
     void switchDecoder(hevc::Backend selected);
     void cycleDecoder();

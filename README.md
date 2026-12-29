@@ -1,6 +1,6 @@
-# 上位机解码本地文件解码程序
+# H.264 / H.265 本地播放与 TCP / UDP 网口采集
 
-`bendi_shipin_jiema` 提供 Windows x64 本地视频播放器和命令行解码测速工具。首次使用请先按[构建和验证](#构建和验证)生成可执行文件。
+`网络推流的解码器` 分支提供 Windows x64 视频播放器、配套推流工具和命令行解码测速工具。首次使用请先按[构建和验证](#构建和验证)生成可执行文件。
 
 Windows x64 播放器按 Annex B 码流中的参数集自动识别 H.264 / AVC 和 H.265 / HEVC，支持 8/10 位 YUV 4:2:0。可以打开或拖入 `.h264`、`.avc`、`.264`、`.h265`、`.hevc`、`.265` 文件。源文件会整体读入内存。MP4、MKV 等容器需先提取视频流。
 
@@ -10,6 +10,7 @@ Windows x64 播放器按 Annex B 码流中的参数集自动识别 H.264 / AVC �
 
 - [性能测试与历史版本比较](BENCHMARK.md) · [分支、标签与旧版代码](BRANCHES.md)
 - [海思与 FFmpeg 解码库、运行文件及版本来源](Windows/README.md)
+- [网口设置、HVS1 帧格式与回环测试](docs/network.md)
 - [1080p、1440p、2160p 单路和 16 路解码测试](docs/multistream.md)
 - [720p 播放器测速复查](docs/test-720p-speed.md) · [持续解码时的 CPU 功耗和频率](docs/test-720p-power.md)
 
@@ -21,6 +22,7 @@ Windows x64 播放器按 Annex B 码流中的参数集自动识别 H.264 / AVC �
 | --- | --- |
 | 切换解码方式 | 点击顶部的解码方式下拉框，或按 D 在可用方式间轮换 |
 | 打开或更换文件 | Ctrl+O、拖放 |
+| 开始或停止网口采集 | 顶部“网口采集”或 Ctrl+N，按 S 退出采集模式 |
 | 播放、暂停、播完重播 | 空格 |
 | 停止并回到首帧 | S |
 | 跳到指定位置 | 点击或拖动进度条，松开后从最近的独立关键帧解到目标帧 |
@@ -31,6 +33,18 @@ Windows x64 播放器按 Annex B 码流中的参数集自动识别 H.264 / AVC �
 | 切换全屏 | 双击画面、F 或 F11，Esc 退出 |
 
 首次启动使用**海思、固定 25 fps**。播放器会在选择改变时将解码器、帧率模式和手动设定的帧率保存到 `%LOCALAPPDATA%\HiSiHevcPlayer\settings.ini`，下次启动自动恢复。选择码流模式后，每个文件都会重新读取帧率。如果保存的 FFmpeg 运行库不可用，本次启动会使用海思。关闭播放器后删除此设置文件可恢复初始设置。
+
+### 网口采集
+
+1. 打开 `build-release/player.exe`，点 **网口采集**。选 TCP 或 UDP，本机测试保留 `127.0.0.1` 和端口 `9000`，点 **开始采集**。
+2. 看到“正在监听”后，在仓库根目录执行与接收端匹配的一条命令。每次采集接收一路推流，下一次发送前重新开始采集。
+
+```powershell
+.\build-release\stream_send.exe --tcp -i .\samples\UVG-60fps\UVG-1080p60.h265
+.\build-release\stream_send.exe --udp -i .\samples\UVG-60fps\UVG-1080p60.h264
+```
+
+没有扩展样片时可用仓库内的 `-i .\test.h265`。跨机推流时，播放器填写接收机网卡的 IPv4 地址，发送命令加 `--host 接收机IPv4 --port 9000`。接收端按 [HVS1 协议](docs/network.md) 解析带帧头、序号、长度和帧尾的 Annex B 图像。其他设备接入时需按该协议封装。
 
 ### 解码方式
 
@@ -100,7 +114,7 @@ ctest --test-dir build-release --output-on-failure
 
 其余视频只保存在测试机。放入 `record.h265`、`bigbuckbunny_480x272.h265`、`111.h265` 和 `tests/avc-sample.264` 后重新配置 CMake，可运行额外的分辨率、异常输入与 H.264 测试。`samples/` 中的扩展样片用于性能评估。
 
-独立运行时将 `player.exe`、`decoder.exe`、同目录下的 DLL 和 `ffmpeg/` 一起复制到同一目录，例如 `dist/`。发布目录和构建缓存均不随源码分发。
+独立运行时将 `player.exe`、`stream_send.exe`、`decoder.exe`、同目录下的 DLL 和 `ffmpeg/` 一起复制到同一目录，例如 `dist/`。发布目录和构建缓存均不随源码分发。
 
 ### 海思 SDK
 

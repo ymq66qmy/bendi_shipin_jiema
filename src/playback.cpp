@@ -1,4 +1,5 @@
 #include "playback.h"
+#include "channel.h"
 
 #include <chrono>
 #include <stdexcept>
@@ -111,6 +112,18 @@ size_t measureSecond(const hevc::Stream &stream, hevc::Backend backend,
     gpuFrames = gpu.load();
     return cpu.load() + gpuFrames;
 }
+
+std::wstring versionLabel(hevc::Backend backend) {
+    const auto version = hevc::backendVersion(backend);
+    const auto pos = version.find_first_of("0123456789", version.rfind("H265Dec ", 0) == 0 ? 8 : 0);
+    const auto number = pos == std::string::npos ? version :
+        version.substr(pos, version.find_first_not_of("0123456789.", pos) - pos);
+    return {number.begin(), number.end()};
+}
+
+unsigned playbackThreads(hevc::Backend backend) {
+    return backend == hevc::Backend::HiSi ? 2 : backend == hevc::Backend::FFmpeg ? 3 : 1;
+}
 } // namespace
 
 Playback::Playback(HWND window) : window_(window), worker_(&Playback::run, this) {}
@@ -129,11 +142,34 @@ void Playback::request(const std::filesystem::path &path, size_t target, bool re
                        hevc::Backend backend, bool measure) {
     std::lock_guard lock(mutex_);
     path_ = path;
+    local_.reset();
     target_ = target;
     backend_ = backend;
     measure_ = measure;
     reopen_ = reopen_ || reopen;
+    resetRequest();
+}
+
+void Playback::listen(const net::Endpoint &local, hevc::Backend backend) {
+    std::lock_guard lock(mutex_);
+    path_.clear();
+    local_ = local;
+    backend_ = backend;
+    target_ = 0;
+    measure_ = false;
+    resetRequest();
+}
+
+void Playback::stop() { request({}, 0); }
+
+LiveStatus Playback::liveStatus() {
+    std::lock_guard lock(mutex_);
+    return live_;
+}
+
+void Playback::resetRequest() {
     ++generation_;
+    live_ = {};
     error_.clear();
     retryOnCpu_ = false;
     rate_ = DecodeRate{};
@@ -183,6 +219,7 @@ void Playback::run() {
         if (quit_) return;
         active = generation_;
         const auto path = path_;
+        const auto local = local_;
         const auto target = target_;
         auto backend = backend_;
         const bool measure = measure_;
@@ -190,13 +227,17 @@ void Playback::run() {
         reopen_ = false;
         lock.unlock();
         try {
-            if (reload || !stream || path != loaded) {
+            if (path.empty()) {
+                stream.reset();
+                measuredFps.reset();
+                if (!local) continue;
+            } else if (reload || !stream || path != loaded) {
                 measuredFps.reset();
                 stream.reset();
                 stream = std::make_unique<hevc::Stream>(path);
                 loaded = path;
             }
-            if (backend == hevc::Backend::HiSi && stream->sequence().codec == hevc::Codec::AVC)
+            if (stream && backend == hevc::Backend::HiSi && stream->sequence().codec == hevc::Codec::AVC)
                 backend = hevc::Backend::FFmpeg;
             if (lastBackend != backend) measuredFps.reset();
             lastBackend = backend;
@@ -214,18 +255,15 @@ void Playback::run() {
                 }
                 rate_ = DecodeRate{};
             }
-            const auto version = hevc::backendVersion(backend);
-            const auto pos = version.find_first_of("0123456789", version.rfind("H265Dec ", 0) == 0 ? 8 : 0);
-            const auto number = pos == std::string::npos ? version :
-                version.substr(pos, version.find_first_not_of("0123456789.", pos) - pos);
-            const std::wstring label(number.begin(), number.end());
+            auto label = stream ? versionLabel(backend) : std::wstring{};
+            auto sequence = stream ? stream->sequence() : hevc::Sequence{};
             DecodeSample cumulative;
             auto start = Clock::now();
-            auto consume = [&](const hevc::Picture &picture) {
+            auto cancelled = [&] { return active != generation_; };
+            const hevc::Sink consume = [&](const hevc::Picture &picture) {
                 const auto work = Clock::now() - start;
                 cumulative.add(work);
                 std::unique_lock guard(mutex_);
-                auto cancelled = [&] { return quit_ || active != generation_; };
                 if (cancelled()) return false;
                 rate_.record(Clock::now(), work);
                 if (picture.number >= target) {
@@ -240,27 +278,88 @@ void Playback::run() {
                     if (!frame) frame = std::make_unique<Surface>();
                     render(picture.frame, *frame);
                     frame->index = picture.number;
-                    frame->codec = stream->sequence().codec;
+                    frame->codec = sequence.codec;
                     frame->backend = backend;
                     frame->version = label;
-                    frame->total = stream->size();
-                    frame->groups = stream->groups(hevc::Backend::FFmpeg).size();
-                    frame->bytes = stream->bytes();
+                    frame->total = stream ? stream->size() : 0;
+                    frame->groups = stream ? stream->groups(hevc::Backend::FFmpeg).size() : 1;
+                    frame->bytes = stream ? stream->bytes() : 0;
                     frame->fps = picture.fps;
                     frame->cumulative = cumulative;
                     frame->measuredFps = measuredFps;
                     frame->measuredGpuFrames = measuredFps ? gpuFrames : 0;
                     guard.lock();
                     if (cancelled()) return false;
+                    // Keep the previous preview available until its replacement
+                    // is ready. A slow UI never blocks the live decoder.
+                    if (local) {
+                        live_.decoded = cumulative.frames;
+                        if (!pending_.empty()) {
+                            pending_.back().swap(frame);
+                            spare_.push_back(std::move(frame));
+                            start = Clock::now();
+                            return true;
+                        }
+                    }
                     pending_.push_back(std::move(frame));
                     if (pending_.size() == 1) PostMessageW(window_, ready, 0, 0);
                 }
                 start = Clock::now();
                 return true;
             };
+            if (local) {
+                net::Receiver receiver(*local, [&](const net::Status &status) {
+                    std::lock_guard guard(mutex_);
+                    if (!cancelled()) live_.input = status;
+                });
+                std::unique_ptr<hevc::Channel> decoder;
+                net::Unit unit;
+                size_t expected = 0;
+                while (receiver.read(unit, cancelled)) {
+                    if (decoder && unit.number != expected) {
+                        start = Clock::now();
+                        if (!decoder->drain()) break;
+                        decoder.reset();
+                    }
+                    if (!decoder) {
+                        if (!unit.independent) {
+                            std::lock_guard guard(mutex_);
+                            if (cancelled()) break;
+                            ++live_.skipped;
+                            live_.waitingForKey = true;
+                            continue;
+                        }
+                        // Only bootstrap/recover on a self-contained IDR. Parse
+                        // dimensions and codec from the actual parameter sets.
+                        hevc::Stream first(unit.data.data(), unit.data.size());
+                        if (first.size() != 1 || !first.repeatable())
+                            throw std::runtime_error("Expected one IDR with parameter sets");
+                        sequence = first.sequence();
+                        if (backend.combined() || !backend.supports(sequence.depth, sequence.codec))
+                            backend = hevc::Backend::FFmpeg;
+                        label = versionLabel(backend);
+                        decoder = hevc::makeChannel(sequence, {1, playbackThreads(backend), backend}, consume);
+                        std::lock_guard guard(mutex_);
+                        if (cancelled()) break;
+                        live_.waitingForKey = false;
+                    }
+                    expected = size_t(unit.number) + 1;
+                    start = Clock::now();
+                    if (!decoder->push(unit.data.data(), unit.data.size(), unit.number)) break;
+                }
+                if (cancelled()) continue;
+                start = Clock::now();
+                if (decoder && !decoder->drain()) continue;
+                if (!cumulative.frames) throw std::runtime_error("No complete independent video frame");
+                std::lock_guard guard(mutex_);
+                if (!cancelled()) {
+                    live_.ended = true;
+                    PostMessageW(window_, ready, 0, 0);
+                }
+                continue;
+            }
             // Feed one ordered stream and retain at most three converted frames.
-            const unsigned threads = backend == hevc::Backend::HiSi ? 2 : backend == hevc::Backend::FFmpeg ? 3 : 1;
-            hevc::decode(*stream, {1, threads, backend, backend.combined()}, consume,
+            hevc::decode(*stream, {1, playbackThreads(backend), backend, backend.combined()}, consume,
                          stream->restart(target, backend));
         } catch (const std::exception &e) {
             std::lock_guard guard(mutex_);

@@ -11,7 +11,8 @@ class Channel {
     std::deque<size_t> pending_;
     const Sink &sink_;
     const int adapter_;
-    virtual bool submit(const Stream &stream, size_t index) = 0;
+    // A zero-length submission flushes delayed pictures.
+    virtual bool submit(const uint8_t *data, size_t bytes, size_t index) = 0;
 
 protected:
     const Sequence &sequence;
@@ -36,16 +37,22 @@ public:
     Channel(const Channel &) = delete;
     virtual ~Channel() = default;
 
-    bool push(const Stream &stream, size_t index) {
+    bool push(const uint8_t *data, size_t bytes, size_t index) {
+        if (!bytes) throw std::runtime_error("Empty access unit");
         pending_.push_back(index);
-        return submit(stream, index);
+        return submit(data, bytes, index);
     }
-    bool drain(const Stream &stream) {
-        if (!submit(stream, stream.size())) return false;
+    bool drain() {
+        static const uint8_t padding[64]{};
+        if (!submit(padding, 0, 0)) return false;
         if (!pending_.empty()) throw std::runtime_error("Missing decoded frames");
         return true;
     }
 };
+
+// The sequence and output callback must outlive the channel.
+std::unique_ptr<Channel> makeChannel(const Sequence &s, const Options &options, const Sink &sink,
+                                     unsigned channel = 0);
 
 #ifdef WITH_FFMPEG
 std::unique_ptr<Channel> makeFFmpeg(const Sequence &s, const Options &options, const Sink &sink);

@@ -5,6 +5,7 @@
 | 分支 | 特点 | 来源（原始文件名） |
 | --- | --- | --- |
 | `main` | Windows 播放器、海思与 FFmpeg 解码、GPU 与混合解码、测速工具 | `src/player.cpp`、`src/benchmark.cpp` |
+| `网络推流的解码器` | TCP / UDP 采集、HVS1 协议解析与实时解码、配套推流工具 | [接入说明](docs/network.md) |
 | `variant/single-thread` | 单线程逐像素转换，带 0~255 裁剪，复用 Mat 减少分配 | `convert_rgb_danxiancheng.cpp` |
 | `variant/opencv` | `cvtColor(COLOR_YCrCb2BGR)` + 按屏幕等比缩放，每帧同步 `imshow` | `convert_rgb_opencv.cpp` |
 | `variant/mt-200fps` | 早期多线程：队列深度 5、8 像素展开、8bit 检查 | `convert_rgb_200fps.cpp` |

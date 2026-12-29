@@ -54,6 +54,7 @@ struct Sequence {
 class Stream {
 public:
     explicit Stream(const std::filesystem::path &path);
+    Stream(const uint8_t *data, size_t bytes);
     size_t size() const { return offsets_.size() - 1; }
     size_t bytes() const { return bytes_; }
     size_t restart(size_t frame, Backend backend = Backend::HiSi) const;
@@ -64,6 +65,7 @@ public:
     size_t length(size_t i) const { return offsets_[i + 1] - offsets_[i]; }
 
 private:
+    void index();
     void indexAvc();
     Sequence sequence_;
     bool firstIsIdr_ = false;

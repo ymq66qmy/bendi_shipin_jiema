@@ -259,16 +259,15 @@ public:
         check(av.avcodec_open2(context.get(), codec, nullptr));
     }
 
-    bool submit(const Stream &stream, size_t index) override {
-        const bool drain = index == stream.size();
+    bool submit(const uint8_t *data, size_t bytes, size_t) override {
+        const bool drain = !bytes;
         if (drain) {
             check(av.avcodec_send_packet(context.get(), nullptr));
         } else {
-            const auto bytes = stream.length(index);
             if (bytes > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)
                 throw std::runtime_error("Oversize access unit");
             check(av.av_new_packet(packet.get(), int(bytes)));
-            std::memcpy(packet->data, stream.data(index), bytes);
+            std::memcpy(packet->data, data, bytes);
             check(av.avcodec_send_packet(context.get(), packet.get()));
             av.av_packet_unref(packet.get());
         }

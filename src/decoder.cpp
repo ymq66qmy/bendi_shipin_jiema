@@ -30,7 +30,18 @@ Stream::Stream(const std::filesystem::path &path) {
     std::memset(data_.get() + bytes_, 0, 64);
     if (!file.seekg(0).read(reinterpret_cast<char *>(data_.get()), length))
         throw runtime_error("Incomplete read");
+    index();
+}
 
+Stream::Stream(const uint8_t *data, size_t bytes) : bytes_(bytes) {
+    if (!data || !bytes || bytes > SIZE_MAX - 64) throw runtime_error("Invalid input buffer");
+    data_.reset(new uint8_t[bytes + 64]);
+    std::memcpy(data_.get(), data, bytes);
+    std::memset(data_.get() + bytes, 0, 64);
+    index();
+}
+
+void Stream::index() {
     // Annex B: 00 00 [00] 01, two-byte NAL header, first_slice_segment_in_pic_flag.
     // Prefix SEI and repeated parameter sets belong to the following picture.
     const auto *base = data_.get();
@@ -240,15 +251,15 @@ public:
 
     ~HiSi() override { SS_H265D_Delete(handle); }
 
-    bool submit(const Stream &stream, size_t index) override {
+    bool submit(const uint8_t *data, size_t bytes, size_t index) override {
         const auto &s = sequence;
-        const bool drain = index == stream.size();
+        const bool drain = !bytes;
         IH265DEC_INARGS in{};
         in.eDecodeMode = drain ? IH265D_DECODE_END : IH265D_DECODE;
-        in.pStream = const_cast<UINT8 *>(stream.data(index));
+        in.pStream = const_cast<UINT8 *>(data);
         if (!drain) {
-            if (stream.length(index) > UINT32_MAX) throw runtime_error("Oversize access unit");
-            in.uiStreamLen = static_cast<UINT32>(stream.length(index));
+            if (bytes > UINT32_MAX) throw runtime_error("Oversize access unit");
+            in.uiStreamLen = static_cast<UINT32>(bytes);
             in.uiTimeStamp = index;
         }
 
@@ -284,6 +295,21 @@ public:
     }
 };
 } // namespace
+
+std::unique_ptr<Channel> makeChannel(const Sequence &s, const Options &opt, const Sink &sink,
+                                     unsigned channel) {
+    if (opt.backend == Backend::HiSi) {
+        if (s.codec != Codec::HEVC) throw runtime_error("H.264 requires FFmpeg");
+        return std::make_unique<HiSi>(s, channel, opt.threads == 2, sink);
+    }
+#ifdef WITH_FFMPEG
+    if (opt.backend.combined() || !opt.backend.supports(s.depth, s.codec))
+        throw runtime_error("Expected a single compatible decoder");
+    return makeFFmpeg(s, opt, sink);
+#else
+    throw runtime_error("FFmpeg disabled in this build");
+#endif
+}
 
 Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start) {
     const auto &groups = stream.groups(opt.backend);
@@ -359,37 +385,29 @@ Result decode(const Stream &stream, Options opt, const Sink &sink, size_t start)
     };
     const Sink &output = opt.ordered && opt.jobs > 1 && sink ? ordered : sink;
     auto worker = [&](unsigned channel) -> Result {
-        std::unique_ptr<Channel> decoder;
-        if (opt.backend == Backend::HiSi) {
-            decoder = std::make_unique<HiSi>(s, channel, opt.threads == 2, output);
-        } else {
-#ifdef WITH_FFMPEG
-            auto local = opt;
-            if (opt.backend.gpu()) {
-                // Start playback immediately on the CPU while D3D11 opens.
-                if (hybrid && (!channel || channel > opt.backend.adapters.size()))
-                    local.backend = Backend::FFmpeg;
-                else
-                    local.backend = Backend(Backend::D3D11,
-                        opt.backend.adapters[(channel - unsigned(hybrid)) % opt.backend.adapters.size()]);
-            }
-            decoder = makeFFmpeg(s, local, output);
-#else
-            throw runtime_error("FFmpeg disabled in this build");
-#endif
+        auto local = opt;
+        if (opt.backend.gpu()) {
+            // Start playback immediately on the CPU while D3D11 opens.
+            if (hybrid && (!channel || channel > opt.backend.adapters.size()))
+                local.backend = Backend::FFmpeg;
+            else
+                local.backend = Backend(Backend::D3D11,
+                    opt.backend.adapters[(channel - unsigned(hybrid)) % opt.backend.adapters.size()]);
         }
+        auto decoder = makeChannel(s, local, output, channel);
         for (size_t job = firstGroup + channel; ; job = next.fetch_add(1)) {
             if (!repeat && job >= groups.size()) break;
             const size_t g = job % groups.size();
             const size_t end = g + 1 == groups.size() ? stream.size() : groups[g + 1];
             for (size_t i = groups[g]; i < end; ++i) {
-                if (cancelled || (timed && Clock::now() >= opt.until) || !decoder->push(stream, i)) {
+                if (cancelled || (timed && Clock::now() >= opt.until) ||
+                    !decoder->push(stream.data(i), stream.length(i), i)) {
                     cancel();
                     return decoder->result;
                 }
             }
         }
-        if (!cancelled && !decoder->drain(stream)) cancel();
+        if (!cancelled && !decoder->drain()) cancel();
         return decoder->result;
     };
     auto guarded = [&](unsigned channel) {

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "decoder.h"
+#include "network.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -54,6 +54,12 @@ struct Surface {
     size_t capacity{};
 };
 
+struct LiveStatus {
+    net::Status input;
+    size_t decoded = 0, skipped = 0;
+    bool waitingForKey = true, ended = false;
+};
+
 // Wall time determines which sample a frame belongs to, but only active
 // decoder time enters the denominator. Exclude presentation and queue waits.
 class DecodeRate {
@@ -89,18 +95,24 @@ public:
     ~Playback();
     void request(const std::filesystem::path &path, size_t target, bool reopen = false,
                  hevc::Backend backend = hevc::Backend::HiSi, bool measure = false);
+    void listen(const net::Endpoint &local, hevc::Backend backend = hevc::Backend::HiSi);
+    void stop();
+    LiveStatus liveStatus();
     bool take(std::unique_ptr<Surface> &current);
     DecodeSample lastSecond();
     void resetRate();
     std::string error(bool *retryOnCpu = nullptr);
 
 private:
+    void resetRequest();
     void run();
 
     HWND window_;
     std::mutex mutex_;
     std::condition_variable changed_;
     std::filesystem::path path_;
+    std::optional<net::Endpoint> local_;
+    LiveStatus live_;
     size_t target_ = 0;
     hevc::Backend backend_ = hevc::Backend::HiSi;
     std::atomic_ullong generation_{0};
