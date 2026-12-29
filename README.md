@@ -76,10 +76,9 @@ GPU 测速为每块选中的显卡创建一个 D3D11VA 会话，计入设备创�
 
 ## 构建和验证
 
-在 Windows x64 上安装 Git LFS、CMake 3.28+ 和 MinGW-w64，确保 PowerShell 可以找到 `g++` 和 `mingw32-make`。在克隆的仓库根目录执行下列命令。GPU 与混合模式需要兼容的硬件和驱动。
+在 Windows x64 上安装 CMake 3.28+ 和 MinGW-w64，确保 PowerShell 可以找到 `g++` 和 `mingw32-make`。在仓库根目录执行下列命令。GPU 与混合模式需要兼容的硬件和驱动。
 
 ```powershell
-git lfs pull --include="test.h265"
 cmake --preset mingw-release -DWITH_FFMPEG=ON
 cmake --build --preset mingw-release -j 4
 ctest --test-dir build-release --output-on-failure
@@ -95,7 +94,7 @@ ctest --test-dir build-release --output-on-failure
 
 ### 测试视频与运行文件
 
-GitHub 仅提供 [test.h265](test.h265)，分辨率 1280×720，共 1648 帧，文件大小 17,187,825 字节。此文件使用 Git LFS。安装 Git LFS 后执行 `git lfs pull` 即可获取原始码流。历史分支的测试也可以使用这份样片。
+仓库仅提供 [test.h265](test.h265)，分辨率 1280×720，共 1648 帧，文件大小 17,187,825 字节。历史分支的测试也可以使用这份样片。
 
 其余视频只保存在测试机。放入 `record.h265`、`bigbuckbunny_480x272.h265`、`111.h265` 和 `tests/avc-sample.264` 后重新配置 CMake，可运行额外的分辨率、异常输入与 H.264 测试。`samples/` 中的扩展样片用于性能评估。
 
@@ -107,7 +106,7 @@ GitHub 仅提供 [test.h265](test.h265)，分辨率 1280×720，共 1648 帧，�
 
 ### 可选的 FFmpeg
 
-仓库包含 Windows x64 的 FFmpeg 导入库和开发头文件。首次启用 FFmpeg 时，CMake 自动下载并校验固定版本的共享库，缓存到 `build-ffmpeg/`。自备开发包可用 `-DFFMPEG_ROOT=D:/ffmpeg` 指向含 `include` 和 `bin` 的目录，也可将配套 DLL 放入 `Windows/ffmpeg/bin/` 后运行 `cmake --fresh --preset mingw-release`。部署时保留 exe 同目录的 DLL 和 `ffmpeg` 子目录。只有选中 FFmpeg 时才会加载它，缺少该目录时仍可使用海思。
+首次启用 FFmpeg 时，CMake 自动下载并校验固定版本的共享库开发包，只解压所需的头文件、DLL 和许可到 `build-ffmpeg/`。自备开发包可用 `-DFFMPEG_ROOT=D:/ffmpeg` 指向含 `include` 和 `bin` 的目录，也可将开发包放在 `Windows/ffmpeg/` 后运行 `cmake --fresh --preset mingw-release`。FFmpeg 按需加载，无需链接额外的 `.lib` 文件。程序目录缺少 `ffmpeg/` 时仍可使用海思。
 
 只构建海思版可在配置时改用 `-DWITH_FFMPEG=OFF`，无需下载 FFmpeg，播放器会隐藏切换按钮。
 

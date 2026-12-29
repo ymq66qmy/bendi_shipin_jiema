@@ -18,26 +18,29 @@ else()
 endif()
 
 add_library(hevc STATIC src/decoder.cpp src/sequence.cpp)
-set_property(SOURCE src/decoder.cpp APPEND PROPERTY OBJECT_DEPENDS "${HISI_DECODER}.dll")
 target_include_directories(hevc SYSTEM PRIVATE "${HISI_SDK}/include")
 target_link_libraries(hevc PUBLIC "${HISI_DECODER}.lib")
-function(copy_runtime target)
-    if(MINGW)
-        get_filename_component(bindir "${CMAKE_CXX_COMPILER}" DIRECTORY)
-        foreach(name libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll)
-            if(EXISTS "${bindir}/${name}")
-                add_custom_command(TARGET ${target} POST_BUILD
-                    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${bindir}/${name}" "$<TARGET_FILE_DIR:${target}>" VERBATIM)
-            endif()
-        endforeach()
-    endif()
-    add_custom_command(TARGET ${target} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${HISI_DECODER}.dll" "$<TARGET_FILE_DIR:${target}>" VERBATIM)
-endfunction()
 
 add_executable(decoder src/benchmark.cpp)
 target_link_libraries(decoder PRIVATE hevc)
-copy_runtime(hevc)
+
+# All executables share one runtime directory. Refresh missing DLLs even on
+# incremental builds without rebuilding the static library or copying any .lib.
+set(runtime_files "${HISI_DECODER}.dll")
+if(MINGW)
+    get_filename_component(bindir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    foreach(name libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll)
+        if(EXISTS "${bindir}/${name}")
+            list(APPEND runtime_files "${bindir}/${name}")
+        endif()
+    endforeach()
+endif()
+set(runtime_dir "$<TARGET_FILE_DIR:decoder>")
+add_custom_target(decoder_runtime
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${runtime_dir}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${runtime_files} "${runtime_dir}"
+    VERBATIM)
+add_dependencies(hevc decoder_runtime)
 if(WITH_FFMPEG)
     include(cmake/ffmpeg.cmake)
 endif()

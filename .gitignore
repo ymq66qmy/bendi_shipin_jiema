@@ -23,4 +23,7 @@ frame_*.png
 /bigbuckbunny_480x272.h265
 /record.h265
 /tests/avc-sample.264
+
+# 可选 FFmpeg 离线开发包
 /Windows/ffmpeg/bin/
+/Windows/ffmpeg/include/

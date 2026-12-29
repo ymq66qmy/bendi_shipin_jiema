@@ -1,8 +1,5 @@
 *.h265 binary
-/test.h265 filter=lfs diff=lfs merge=lfs -text
 *.264 binary
 *.dll binary
 *.lib binary
-*.dll.a binary
-Windows/ffmpeg/include/** -text
 Windows/ffmpeg/LICENSE.txt -text
